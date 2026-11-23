@@ -174,6 +174,7 @@ class Main(Star):
     ) -> None:
         if not self.cfg.recognition_enabled or self.pipeline.paused:
             return
+        message_id = str(getattr(event.message_obj, "message_id", "") or "")
         direct = _collect_media(event)
         refs = []
         if _has_forward(event):
@@ -182,6 +183,14 @@ class Main(Star):
                 refs = await extractor.from_event(event)
             except Exception:
                 self.logger.exception("解析合并聊天记录失败")
+        if not direct and not refs and _is_flash_message(event) and message_id:
+            try:
+                flash = ForwardMediaExtractor(event.bot, self.logger)
+                refs = await flash.from_message_id(message_id)
+                if refs:
+                    self.logger.info("闪照已通过 get_msg 解析: media=%d", len(refs))
+            except Exception:
+                self.logger.exception("解析闪照失败")
         items = [(component, kind, event.get_sender_id(), event.get_sender_name()) for component, kind in direct]
         if direct and event.get_sender_name() and not self._stopping:
             fixed = self.store.backfill_sender_by_name(
@@ -207,7 +216,6 @@ class Main(Star):
         if group_id and not self.rate_limiter.allow(group_id):
             self.logger.warning("触发频率限制，媒体已跳过")
             return
-        message_id = str(getattr(event.message_obj, "message_id", "") or "")
         for component, media_type, sender_id, sender_name in items:
             await self.pipeline.enqueue(
                 Job(
@@ -930,6 +938,17 @@ class Main(Star):
         if status == "error":
             return f"审核失败：{error}"
         return f"已{'收藏' if accept else '拒绝'} {row['id']}"
+
+
+def _is_flash_message(event: AstrMessageEvent) -> bool:
+    text = str(getattr(event, "message_str", "") or "")
+    raw = getattr(event.message_obj, "raw_message", "")
+    try:
+        raw_text = raw if isinstance(raw, str) else str(raw)
+    except Exception:
+        raw_text = ""
+    lowered = (text + " " + raw_text).lower()
+    return "闪照" in lowered or "flash" in lowered
 
 
 def _collect_media(event: AstrMessageEvent) -> list[tuple[object, str]]:

@@ -74,6 +74,21 @@ class ForwardMediaExtractor:
             await self._walk_astrbot(component, refs, 0, "", "", str(getattr(event.message_obj, "message_id", "") or ""))
         return refs
 
+    async def from_message_id(self, message_id: str) -> list[MediaRef]:
+        """Resolve media through get_msg (used for expiring flash images)."""
+        if self.bot is None or not str(message_id or "").strip():
+            return []
+        try:
+            response = await self.bot.call_action("get_msg", message_id=str(message_id))
+        except Exception:
+            return []
+        data = response.get("data") if isinstance(response, dict) else None
+        payload = data if isinstance(data, dict) else response
+        out: list[MediaRef] = []
+        if isinstance(payload, dict):
+            await self._walk_payload(payload, out, 0, "", "", str(message_id))
+        return out
+
     async def _walk_astrbot(
         self,
         component: object,
