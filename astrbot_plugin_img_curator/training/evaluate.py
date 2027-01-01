@@ -21,9 +21,58 @@ from model import POSITIVE_INDEX, eval_transform, load_model_from_checkpoint  # 
 from utils import binary_metrics, load_json, multiclass_metrics, resolve_device, save_json  # noqa: E402
 
 
+HEATMAP_GROUPS = (
+    ("collect_ok", "正确的 collect"),
+    ("skip_to_collect", "误判 skip → collect"),
+    ("collect_to_skip", "漏判 collect → skip"),
+)
+
+
+def pick_heatmap_groups(
+    paths: list[str],
+    labels: list[int],
+    scores: list[float],
+    predictions: list[int],
+    per_group: int,
+) -> list[tuple[str, int, str, int, int, float]]:
+    """每组挑 K 张：正确的 collect / skip→collect 误判 / collect→skip 漏判。
+
+    返回 [(group, index, path, label, prediction, score)]，组内保持 split 原始顺序。
+    """
+    matchers = {
+        "collect_ok": lambda label, pred: label == 2 and pred == 2,
+        "skip_to_collect": lambda label, pred: label == 0 and pred == 2,
+        "collect_to_skip": lambda label, pred: label == 2 and pred == 0,
+    }
+
+    picked: list[tuple[str, int, str, int, int, float]] = []
+    for group, _title in HEATMAP_GROUPS:
+        match = matchers[group]
+        indexes = [i for i, (label, pred) in enumerate(zip(labels, predictions)) if match(label, pred)]
+        for index in indexes[: max(0, int(per_group))]:
+            picked.append((group, index, paths[index], labels[index], predictions[index], scores[index]))
+    return picked
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate DINOv2 classifier")
     parser.add_argument("--ckpt", type=int, default=None, help="use ckpt/epoch_NNNN.pt")
+    parser.add_argument(
+        "--heatmaps",
+        type=int,
+        default=3,
+        metavar="K",
+        help="每组导出 K 张面板（正确 collect / skip→collect / collect→skip），默认 3；0 关闭",
+    )
+    parser.add_argument("--heatmap-dir", type=Path, default=None, help="heatmap output dir, default <run>/heatmaps")
+    parser.add_argument("--heatmap-alpha", type=float, default=0.55, help="heatmap blend strength, default 0.55")
+    parser.add_argument(
+        "--extra-modes",
+        nargs="+",
+        default=[],
+        choices=["last", "last4", "full", "heads", "bands"],
+        help="除了 4 联面板，额外导出的图（heads/bands 是蒙太奇）",
+    )
     cli = parser.parse_args()
     cfg = config_utils.section("evaluate")
     p = config_utils.paths()
@@ -82,6 +131,77 @@ def main() -> int:
         for path, label, score in zip(paths, collect_labels, scores)
         if label == 1 and score < threshold
     ]
+
+    heatmaps: list[dict] = []
+    if cli.heatmaps > 0:
+        from attention import save_heatmaps, save_panel
+
+        heatmap_dir = (cli.heatmap_dir or (p.run_dir / "heatmaps")).expanduser().resolve()
+        transform = eval_transform(image_size=image_size)
+        picked = pick_heatmap_groups(paths, labels, scores, predictions, cli.heatmaps)
+        if not picked:
+            print("WARNING: 没有任何一组图片可选，跳过热力图")
+        for group, index, source, label, predicted, score in picked:
+            label_name = class_names[label] if label < len(class_names) else str(label)
+            pred_name = class_names[predicted] if predicted < len(class_names) else str(predicted)
+            stem = f"{group}_{index:04d}_{Path(source).stem}"
+            try:
+                panel = save_panel(
+                    model,
+                    Path(source),
+                    heatmap_dir,
+                    stem,
+                    transform=transform,
+                    device=device,
+                    alpha=float(cli.heatmap_alpha),
+                    grid=16,
+                    target_index=POSITIVE_INDEX,
+                )
+            except Exception as exc:  # 单张图失败不影响整体评估
+                print(f"WARNING: heatmap failed for {source}: {exc}")
+                continue
+            heatmaps.append(
+                {
+                    "path": str(panel),
+                    "source": source,
+                    "group": group,
+                    "layout": "input / last layer / last4 rollout / occlusion 16x16",
+                    "label": label_name,
+                    "prediction": pred_name,
+                    "collect_score": score,
+                }
+            )
+            print(f"panel: {panel}")
+
+            if cli.extra_modes:
+                try:
+                    written = save_heatmaps(
+                        model,
+                        Path(source),
+                        heatmap_dir,
+                        stem,
+                        transform=transform,
+                        device=device,
+                        modes=cli.extra_modes,
+                        alpha=float(cli.heatmap_alpha),
+                    )
+                except Exception as exc:
+                    print(f"WARNING: extra heatmaps failed for {source}: {exc}")
+                    continue
+                for target in written:
+                    heatmaps.append(
+                        {
+                            "path": str(target),
+                            "source": source,
+                            "group": group,
+                            "mode": target.stem.split("__")[-1],
+                            "label": label_name,
+                            "prediction": pred_name,
+                            "collect_score": score,
+                        }
+                    )
+                    print(f"heatmap: {target}")
+
     output = {
         "split": split,
         "checkpoint": str(checkpoint_path),
@@ -98,6 +218,7 @@ def main() -> int:
         "multiclass_confusion_matrix": three_class["confusion_matrix"],
         "false_positives": false_positives,
         "false_negatives": false_negatives,
+        "heatmaps": heatmaps,
         "dedupe": report.__dict__,
         "class_names": class_names,
     }
@@ -134,6 +255,8 @@ def main() -> int:
     )
     print(f"false positives: {len(false_positives)} (listed in {out_path})")
     print(f"false negatives: {len(false_negatives)} (listed in {out_path})")
+    if cli.heatmaps > 0:
+        print(f"heatmap panels: {len(heatmaps)} written to {heatmap_dir}")
     print(f"wrote {out_path} and {csv_path}")
     return 0
 

@@ -266,6 +266,60 @@ python training\evaluate.py --ckpt 20
 - `evaluation_test.csv`：每张图的真实类别、三分类预测、collect 概率和阈值；
 - `false_positives`、`false_negatives` 列表。
 
+### 热力图（评估默认输出）
+
+`evaluate.py` **默认就会导出热力图**，写到 `runs/taste_dinov2_v1/heatmaps/`。每组挑 3 张：
+
+| 组 | 内容 |
+|---|---|
+| `collect_ok` | 正确的 collect（真实 collect，预测 collect） |
+| `skip_to_collect` | 误判：真实 skip，预测 collect |
+| `collect_to_skip` | 漏判：真实 collect，预测 skip |
+
+每张图输出**一张 4 联 PNG**（`<组>_<序号>_<hash>__panel.png`）：
+
+```text
+input  |  last layer  |  last4 rollout  |  occlusion 16x16
+```
+
+1. **原图**（已按 exif 转正、RGB）；
+2. **Last Layer Attention**：第 12 层多头注意力均值，取 CLS 行；
+3. **Last4 Rollout**：第 9–12 层 attention rollout，取 CLS 行；
+4. **16×16 遮挡敏感性**：把 224×224 切成 16×16 格，逐格用 ImageNet 均值色盖住，记录
+   `P(collect)` 下降多少；只保留正值并归一化，**亮 = 模型靠这块区域判成 collect**。
+   与 patch 网格同尺寸，所以能和上面两张注意力图直接对照。
+
+```powershell
+python training\evaluate.py                    # 默认：每组 3 张，4 联面板
+python training\evaluate.py --heatmaps 5       # 每组 5 张
+python training\evaluate.py --heatmaps 0       # 关闭
+python training\evaluate.py --heatmap-dir D:\hm --heatmap-alpha 0.4
+python training\evaluate.py --extra-modes heads bands   # 额外再出逐头 / 分段蒙太奇
+```
+
+额外模式（`--extra-modes`，默认不出）：
+
+| 模式 | 内容 |
+|---|---|
+| `last` / `last4` / `full` | 单独导出某个 rollout（`full` = 全部 12 层） |
+| `heads` | 第 12 层逐头各一张（ViT-S/14 共 6 头），3×2 蒙太奇 |
+| `bands` | 1–4 / 5–8 / 9–12 三段 rollout，标签 `L1-4` `L5-8` `L9-12` |
+
+实现要点（`training/attention.py`）：
+
+- rollout：每层取多头均值、加残差单位阵、行归一化后连乘，取 CLS 行还原成 16×16 patch 网格；
+- 渲染：jet 配色、双线性放大叠到原图，不依赖 matplotlib；
+- 成本：遮挡图每张要 256 次前向（按 64 分批），GPU 上每张约 1–2 秒，CPU 会慢很多；
+- 热力图在指标算完**之后**才跑，不影响评估数字；
+- timm 默认走 fused attention（`F.scaled_dot_product_attention`），不产生注意力矩阵，所以
+  `attention.py` 会临时把每个 block 的 `fused_attn` 关掉、hook `attn_drop` 输出，结束后恢复。
+
+**边界**：前两张注意力图不是类别贡献图（只说明信息怎么流到 CLS）；第 4 张遮挡图才是"模型的
+判断依赖哪块"的近似，但它受遮挡填充色和 14px 网格粒度限制，只能当粗粒度证据。
+
+输出同时写进 `evaluation_test.json` 的 `heatmaps` 字段（含组别、布局、原图、真实/预测类别、
+collect 分数）。
+
 ---
 
 ## 7. 导出 ONNX
