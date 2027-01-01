@@ -46,12 +46,18 @@
 
 ---
 
-## 4. 后续模型优化待办（待数据库与线上去重完成后执行）
+## 4. 后续模型优化待办
 
-1. **SigLIP-B/16 精调**：B6 在第 1 epoch 即达峰值（`lr_backbone=5e-5` 偏高），下调 `lr_backbone` 至 `1e-5 ~ 2e-5` + 尝试解冻 4–6 层 + 测试 `vit_base_patch16_siglip_384` 分辨率收益。
-2. **ONNX INT8 动态量化评估**：验证 `SigLIP-B/16` INT8 量化后的体积（预期 354MB → ~95MB）、4 核 CPU 延迟（预期 ~1.2× 旧版）及 test 精度损失。
-3. **推理契约升级（`inference.py` & `model_config.json`）**：
-   - 新增 `preprocess_mode: "letterbox"`（兼容旧 `center_crop`）与动态 `mean/std`（SigLIP 为 `0.5/0.5`）；
-   - `class_names: ["skip", "collect"]`，`positive_class_index: 1`；
-   - 同步更新 `training/export_onnx.py`、`training/test_onnx.py`、`training/publish_hf.py`。
-4. **视觉去重脚本改进**：`visual_dedupe.py` 对 GIF 改取中段非空白帧（避免黑屏/白屏首帧导致不同 GIF 被误聚到一组）。
+1. **已验证完成（v2.0.0 已发布至 `laiyoi/femboydetector`）**：
+   - `T1_siglip_b16_uf4_lr15e6`（`lr_backbone=1.5e-5`，解冻 4 层，Letterbox 224）：端到端 FP32 ONNX 测试 **PR-AUC 0.9762 / ROC-AUC 0.9784 / Precision 95.12% / Recall 93.35% / F1 0.9423**（FP=18, FN=25），4 线程 CPU 67.6 ms/张；
+   - INT8 动态量化实测掉点严重（PR-AUC 0.7702），已放弃，线上保持 FP32；
+   - **方案 A（单主干双头）实测结论**：共享后 4 层主干时，粗筛头与细分头在难负样本上梯度方向相反，盲测 F1 0.9227 低于单头 v2（0.9423）。后续若做两阶段细分，改走 **方案 B（独立两模型串联：18ms 轻量 224 粗筛 + 384px 独立专精细分模型）**。
+2. **四角平台水印检测（待后续设计）**：
+   - 优先检测图片四角是否存在社交/搬运平台水印（如小红书、微博、抖音、快手、推特等角标/ID 水印，作为疑似网图或 `skip` 强特征）；
+   - **白名单豁免**：图片底部的**手机相机水印**（如小米/徕卡、OPPO/哈苏、vivo/蔡司、华为/XMAGE、iQOO 底部相机信息条）属于原图自拍正常特征，**不影响收藏**，不能误伤。
+3. **预处理与去重改进**：
+   - `prepare_bench_dataset.py` 增加**同视频内帧间 dHash 去重**（避免静止视频抽出 4 张几乎相同的帧拉偏训练/评估权重）；
+   - `visual_dedupe.py` 对 GIF 改取中段非空白帧（避免黑屏/白屏首帧误聚）。
+4. **第二阶段（可选）**：
+   - 评估 **方案 B（轻量 224 粗筛 + 384px 独立细分）** 对“同穿搭难负样本”误判率的压降；
+   - 结合 `EVIDENCE_SUPERVISION_PLAN.md` 的 Contradict 反证区域监督（仅在难负样本增补后仍存在关注偏移时启用）。
