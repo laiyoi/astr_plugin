@@ -38,6 +38,10 @@ collect     收藏
   - 导出 zip 训练集；
   - 群聊黑白名单：`group_whitelist` 非空时只接收白名单群，`group_blacklist` 中的群永不接收图片；
 - `forward_to_qq` 或 `/imgfilter forward_to <QQ>`：识别为收藏后自动私聊转发给指定 QQ；
+  - 单 QQ 连接时使用 AstrBot 官方主动消息接口；
+  - 多 QQ / 多 Service 时，`/imgfilter forward_to` 会记录执行命令的机器人和平台并优先使用；
+    也可以在配置中显式填写 `forward_platform_id`（AstrBot 平台实例 ID）和 `forward_self_id`（机器人 QQ）；
+  - 转发失败只记录日志，不会影响图片收藏、分类和数据库记录；
 - 发布者按已保存数量/平均分排行；
 - 在「QQ 映射」页手动设置昵称与真实 QQ 的对应，立即回填该昵称下所有 QQ 未知的历史图片；
 - 保存用户所在群、群昵称（群名片）和基础昵称，映射页可查看；
@@ -56,6 +60,21 @@ HF repo: laiyoi/femboydetector
 ```
 
 公共仓库会自动下载模型到插件数据目录的 `models/femboydetector/`。插件会按 `model_update_interval_sec` 自动检查更新并热切换；管理员也可以执行 `/imgfilter model update` 手动拉取。私有仓库需要在运行环境中设置 `HF_TOKEN`。
+
+## 自动转发（SnowLuma / OneBot v11）
+
+- SnowLuma 通过 AstrBot 的 `aiocqhttp` 适配器接入；反向 WebSocket 必须包含 **API 角色**（`universal` 或 `api`），只连接 `event` 角色时主动私聊会报 `ApiNotAvailable`。
+- 只有一个 OneBot API 连接时，优先使用 AstrBot 官方 `Context.send_message` 主动发送。
+- 多个 QQ / 多个 Service 连接时，`/imgfilter forward_to <QQ>` 会记录执行命令的平台实例和机器人 QQ，并优先用它们发送；也可以在配置中显式填写 `forward_platform_id` / `forward_self_id`。没有可用路由时只记警告，不会随便挑一个机器人发送。
+- 图片以 base64 发送，视频以 `file://` URI 发送；日志中的 QQ 会掩码。
+- 转发失败只影响本条转发：收藏记录在转发前已经写入 SQLite/CSV。
+
+验证：
+
+1. 管理员执行 `/imgfilter forward_to <你的QQ>`；
+2. 执行 `/imgfilter status`，确认“自动转发”后面显示平台和机器人；
+3. 让机器人识别并收藏一张图片；
+4. 日志出现 `已自动转发收藏图片到 QQ 123****789（平台 ... / 机器人 ...，官方接口）` 或 `OneBot API`，且私聊收到图片。
 
 ## 网页
 

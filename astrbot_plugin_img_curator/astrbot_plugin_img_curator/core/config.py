@@ -57,6 +57,8 @@ class PluginConfig:
     group_whitelist: list[str]
     group_blacklist: list[str]
     forward_to_qq: str
+    forward_platform_id: str
+    forward_self_id: str
     save_pending: bool
     dedupe: bool
     strip_metadata: bool
@@ -83,6 +85,20 @@ class PluginConfig:
     download_timeout_sec: int
     suspicious_save_at: int
     suspicious_cache_below: int
+    history_band: float
+    cold_start_saves: int
+    pending_ttl_hours: int
+    pending_evict: str
+    no_sender_action: str
+    reeval_on_save: bool
+    dhash_dedupe: bool
+    dhash_threshold: int
+    repost_min_groups: int
+    repost_min_senders: int
+    repost_auto_downgrade: bool
+    burst_window_sec: int
+    burst_boost_delta: float
+    burst_min_high_count: int
     data_dir: Path
     save_dir: Path
     pending_dir: Path
@@ -110,6 +126,8 @@ class PluginConfig:
             group_whitelist=_id_list(raw, "group_whitelist"),
             group_blacklist=_id_list(raw, "group_blacklist"),
             forward_to_qq=str(raw.get("forward_to_qq", "") or "").strip(),
+            forward_platform_id=str(raw.get("forward_platform_id", "") or "").strip(),
+            forward_self_id=str(raw.get("forward_self_id", "") or "").strip(),
             save_pending=_bool(raw, "save_pending", True),
             dedupe=_bool(raw, "dedupe", True),
             strip_metadata=_bool(raw, "strip_metadata", True),
@@ -134,8 +152,22 @@ class PluginConfig:
             auto_update_model=_bool(raw, "auto_update_model", True),
             model_update_interval_sec=_int(raw, "model_update_interval_sec", 21600, 300, 30 * 24 * 3600),
             download_timeout_sec=_int(raw, "download_timeout_sec", 600, 10, 3600),
-            suspicious_save_at=_int(raw, "suspicious_save_at", 5, 1, 1000),
-            suspicious_cache_below=_int(raw, "suspicious_cache_below", 3, 0, 1000),
+            suspicious_save_at=_int(raw, "history_save_at", _int(raw, "suspicious_save_at", 5, 1, 1000), 1, 1000),
+            suspicious_cache_below=_int(raw, "history_cache_below", _int(raw, "suspicious_cache_below", 3, 0, 1000), 0, 1000),
+            history_band=_float(raw, "history_band", 0.08, 0.0, 0.45),
+            cold_start_saves=_int(raw, "cold_start_saves", 1, 0, 10),
+            pending_ttl_hours=_int(raw, "pending_ttl_hours", 72, 0, 24 * 90),
+            pending_evict=str(raw.get("pending_evict", "lowest_score") or "lowest_score").strip(),
+            no_sender_action=str(raw.get("no_sender_action", "pending") or "pending").strip(),
+            reeval_on_save=_bool(raw, "reeval_on_save", True),
+            dhash_dedupe=_bool(raw, "dhash_dedupe", True),
+            dhash_threshold=_int(raw, "dhash_threshold", 5, 0, 16),
+            repost_min_groups=_int(raw, "repost_min_groups", 2, 2, 20),
+            repost_min_senders=_int(raw, "repost_min_senders", 2, 2, 20),
+            repost_auto_downgrade=_bool(raw, "repost_auto_downgrade", False),
+            burst_window_sec=_int(raw, "burst_window_sec", 60, 0, 600),
+            burst_boost_delta=_float(raw, "burst_boost_delta", 0.06, 0.0, 0.3),
+            burst_min_high_count=_int(raw, "burst_min_high_count", 2, 1, 20),
             data_dir=data_dir,
             save_dir=_path(raw, "save_dir", data_dir / "images"),
             pending_dir=_path(raw, "pending_dir", data_dir / "pending"),

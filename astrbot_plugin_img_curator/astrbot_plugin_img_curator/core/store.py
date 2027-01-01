@@ -8,12 +8,15 @@ instead of appending a second, contradictory one.
 from __future__ import annotations
 
 import csv
+import json
 import os
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from .phash import hamming64
 
 CSV_COLUMNS = [
     "image_id",
@@ -107,7 +110,16 @@ class Store:
                     review_label TEXT,
                     created_at TEXT NOT NULL,
                     reviewed_at TEXT,
-                    poster_path TEXT
+                    poster_path TEXT,
+                    dhash INTEGER,
+                    decision TEXT,
+                    decision_detail TEXT,
+                    model_version TEXT,
+                    distinct_senders INTEGER NOT NULL DEFAULT 1,
+                    distinct_groups INTEGER NOT NULL DEFAULT 1,
+                    is_repost INTEGER NOT NULL DEFAULT 0,
+                    exported_batch_id TEXT,
+                    exported_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_images_status ON images(status);
                 CREATE INDEX IF NOT EXISTS idx_images_created ON images(created_at);
@@ -123,9 +135,36 @@ class Store:
                     latency_ms REAL,
                     first_seen TEXT NOT NULL,
                     last_seen TEXT NOT NULL,
+                    dhash INTEGER,
                     PRIMARY KEY (sha256, image_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_seen_status ON seen(status);
+                CREATE TABLE IF NOT EXISTS image_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    image_id TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    dhash INTEGER,
+                    sender_id TEXT NOT NULL DEFAULT '',
+                    sender_name TEXT DEFAULT '',
+                    group_id TEXT NOT NULL DEFAULT '',
+                    group_name TEXT DEFAULT '',
+                    message_id TEXT DEFAULT '',
+                    burst_id TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_image ON image_events(image_id);
+                CREATE INDEX IF NOT EXISTS idx_events_sender ON image_events(sender_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_events_burst ON image_events(burst_id);
+                CREATE TABLE IF NOT EXISTS export_batches (
+                    batch_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    labels TEXT NOT NULL,
+                    only_reviewed INTEGER NOT NULL DEFAULT 1,
+                    counts_json TEXT NOT NULL,
+                    total_files INTEGER NOT NULL DEFAULT 0,
+                    note TEXT DEFAULT ''
+                );
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -156,15 +195,49 @@ class Store:
             )
 
     def _ensure_columns(self) -> None:
-        """Forward-compatible migration for the two video columns."""
+        """Forward-compatible V2 schema migration."""
         with self._lock:
             columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(images)")}
-            if "source_type" not in columns:
-                self._conn.execute("ALTER TABLE images ADD COLUMN source_type TEXT")
-            if "frame_time" not in columns:
-                self._conn.execute("ALTER TABLE images ADD COLUMN frame_time REAL")
-            if "poster_path" not in columns:
-                self._conn.execute("ALTER TABLE images ADD COLUMN poster_path TEXT")
+            add_image_cols = [
+                ("source_type", "TEXT"),
+                ("frame_time", "REAL"),
+                ("poster_path", "TEXT"),
+                ("dhash", "INTEGER"),
+                ("decision", "TEXT"),
+                ("decision_detail", "TEXT"),
+                ("model_version", "TEXT"),
+                ("distinct_senders", "INTEGER NOT NULL DEFAULT 1"),
+                ("distinct_groups", "INTEGER NOT NULL DEFAULT 1"),
+                ("is_repost", "INTEGER NOT NULL DEFAULT 0"),
+                ("exported_batch_id", "TEXT"),
+                ("exported_at", "TEXT"),
+            ]
+            for col, typ in add_image_cols:
+                if col not in columns:
+                    self._conn.execute(f"ALTER TABLE images ADD COLUMN {col} {typ}")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_images_dhash ON images(dhash)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_images_repost ON images(is_repost)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_images_exported ON images(exported_batch_id)")
+
+            seen_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(seen)")}
+            if "dhash" not in seen_cols:
+                self._conn.execute("ALTER TABLE seen ADD COLUMN dhash INTEGER")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_seen_dhash ON seen(dhash)")
+
+            # One-time backfill of image_events for legacy databases
+            ev_count = self._conn.execute("SELECT COUNT(*) AS n FROM image_events").fetchone()["n"]
+            if ev_count == 0:
+                img_count = self._conn.execute("SELECT COUNT(*) AS n FROM images").fetchone()["n"]
+                if img_count > 0:
+                    self._conn.execute(
+                        """
+                        INSERT INTO image_events
+                            (image_id, sha256, dhash, sender_id, sender_name, group_id, group_name, message_id, burst_id, created_at)
+                        SELECT id, sha256, dhash, COALESCE(sender_id,''), COALESCE(sender_name,''),
+                               COALESCE(group_id,''), COALESCE(group_name,''), COALESCE(message_id,''), '', created_at
+                        FROM images
+                        """
+                    )
 
     def close(self) -> None:
         with self._lock:
@@ -212,6 +285,100 @@ class Store:
             row = self._conn.execute("SELECT * FROM seen WHERE sha256=?", (sha256,)).fetchone()
         return dict(row) if row else None
 
+    def find_by_dhash(self, dhash: int | None, max_dist: int = 5) -> dict[str, Any] | None:
+        """Find nearest existing image/seen record within perceptual dHash Hamming distance."""
+        if dhash is None:
+            return None
+        with self._lock:
+            exact = self._conn.execute(
+                "SELECT id AS image_id, sha256, status, dhash, 0 AS dist FROM images WHERE dhash=? LIMIT 1",
+                (dhash,),
+            ).fetchone()
+            if exact:
+                return dict(exact)
+            if max_dist <= 0:
+                exact_seen = self._conn.execute(
+                    "SELECT image_id, sha256, status, dhash, 0 AS dist FROM seen WHERE dhash=? LIMIT 1",
+                    (dhash,),
+                ).fetchone()
+                return dict(exact_seen) if exact_seen else None
+            best: dict[str, Any] | None = None
+            best_d = max_dist + 1
+            for row in self._conn.execute(
+                "SELECT id AS image_id, sha256, status, dhash FROM images WHERE dhash IS NOT NULL"
+            ):
+                d = hamming64(dhash, int(row["dhash"]))
+                if d < best_d:
+                    best_d = d
+                    best = dict(row)
+                    best["dist"] = d
+                    if d == 0:
+                        break
+            if best is not None:
+                return best
+            for row in self._conn.execute(
+                "SELECT image_id, sha256, status, dhash FROM seen WHERE dhash IS NOT NULL"
+            ):
+                d = hamming64(dhash, int(row["dhash"]))
+                if d < best_d:
+                    best_d = d
+                    best = dict(row)
+                    best["dist"] = d
+                    if d == 0:
+                        break
+            return best
+
+    def record_event(
+        self,
+        *,
+        image_id: str,
+        sha256: str,
+        dhash: int | None = None,
+        sender_id: str = "",
+        sender_name: str = "",
+        group_id: str = "",
+        group_name: str = "",
+        message_id: str = "",
+        burst_id: str = "",
+        created_at: str | None = None,
+        repost_min_groups: int = 2,
+        repost_min_senders: int = 2,
+    ) -> dict[str, Any]:
+        """Record a media appearance event and update cross-group/cross-sender repost stats."""
+        stamp = created_at or now_iso()
+        sid = str(sender_id or "").strip()
+        gid = str(group_id or "").strip()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO image_events
+                    (image_id, sha256, dhash, sender_id, sender_name, group_id, group_name, message_id, burst_id, created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,
+                (image_id, sha256, dhash, sid, str(sender_name or ""), gid, str(group_name or ""), str(message_id or ""), str(burst_id or ""), stamp),
+            )
+            stats = self._conn.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT CASE WHEN sender_id NOT IN ('', '1094950020') THEN sender_id END) AS n_senders,
+                    COUNT(DISTINCT CASE WHEN group_id <> '' THEN group_id END) AS n_groups
+                FROM image_events
+                WHERE image_id = ?
+                """,
+                (image_id,),
+            ).fetchone()
+            n_senders = max(1, int(stats["n_senders"] or 0))
+            n_groups = max(1, int(stats["n_groups"] or 0))
+            is_repost = 1 if (
+                int(stats["n_senders"] or 0) >= repost_min_senders
+                and int(stats["n_groups"] or 0) >= repost_min_groups
+            ) else 0
+            self._conn.execute(
+                "UPDATE images SET distinct_senders=?, distinct_groups=?, is_repost=CASE WHEN is_repost=1 THEN 1 ELSE ? END WHERE id=?",
+                (n_senders, n_groups, is_repost, image_id),
+            )
+        return {"distinct_senders": n_senders, "distinct_groups": n_groups, "is_repost": bool(is_repost)}
+
     def mark_seen(
         self,
         sha256: str,
@@ -221,6 +388,7 @@ class Store:
         score: float | None = None,
         margin: float | None = None,
         latency_ms: float | None = None,
+        dhash: int | None = None,
     ) -> bool:
         """Record a hash event. Returns False only when the same (hash, id) exists."""
         if image_id is None:
@@ -231,27 +399,29 @@ class Store:
         with self._lock:
             try:
                 self._conn.execute(
-                    "INSERT INTO seen(sha256,image_id,status,score,margin,latency_ms,first_seen,last_seen) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
-                    (sha256, image_id, status, score, margin, latency_ms, stamp, stamp),
+                    "INSERT INTO seen(sha256,image_id,status,score,margin,latency_ms,first_seen,last_seen,dhash) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (sha256, image_id, status, score, margin, latency_ms, stamp, stamp, dhash),
                 )
             except sqlite3.IntegrityError:
                 self._conn.execute(
-                    "UPDATE seen SET last_seen=? WHERE sha256=? AND image_id=?", (stamp, sha256, image_id)
+                    "UPDATE seen SET last_seen=?, dhash=COALESCE(?, dhash) WHERE sha256=? AND image_id=?",
+                    (stamp, dhash, sha256, image_id),
                 )
                 return False
         return True
 
-    def record_image(self, record: dict[str, Any]) -> bool:
-        """Atomically store an image row and its seen hash."""
+    def record_image(self, record: dict[str, Any], *, burst_id: str = "") -> bool:
+        """Atomically store an image row, its seen hash, and its initial appearance event."""
         columns = [
             "id", "sha256", "status", "source_type", "frame_time", "file_name", "stored_path", "source", "mime",
             "width", "height", "size_bytes", "sender_id", "sender_name", "group_id",
             "group_name", "message_id", "score", "margin", "top_group", "top_prompt",
             "model", "latency_ms", "created_at", "poster_path",
+            "dhash", "decision", "decision_detail", "model_version",
         ]
         values = [record.get(c) for c in columns]
-        stamp = now_iso()
+        stamp = record.get("created_at") or now_iso()
         with self._lock:
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
@@ -260,8 +430,8 @@ class Store:
                     values,
                 )
                 self._conn.execute(
-                    "INSERT INTO seen(sha256,image_id,status,score,margin,latency_ms,first_seen,last_seen) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
+                    "INSERT INTO seen(sha256,image_id,status,score,margin,latency_ms,first_seen,last_seen,dhash) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
                     (
                         record["sha256"],
                         record["id"],
@@ -270,6 +440,26 @@ class Store:
                         record.get("margin"),
                         record.get("latency_ms"),
                         stamp,
+                        stamp,
+                        record.get("dhash"),
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO image_events
+                        (image_id, sha256, dhash, sender_id, sender_name, group_id, group_name, message_id, burst_id, created_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        record["id"],
+                        record["sha256"],
+                        record.get("dhash"),
+                        str(record.get("sender_id") or ""),
+                        str(record.get("sender_name") or ""),
+                        str(record.get("group_id") or ""),
+                        str(record.get("group_name") or ""),
+                        str(record.get("message_id") or ""),
+                        str(burst_id or ""),
                         stamp,
                     ),
                 )
@@ -667,6 +857,10 @@ class Store:
         min_score: float | None = None,
         max_score: float | None = None,
         include_missing: bool = False,
+        reviewed: str = "",
+        repost: str = "",
+        exported: str = "",
+        decision: str = "",
     ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -681,6 +875,25 @@ class Store:
         if label:
             clauses.append("COALESCE(NULLIF(review_label,''), top_group) = ?")
             params.append(label)
+        if reviewed == "yes":
+            clauses.append("COALESCE(review_label, '') <> ''")
+        elif reviewed == "no":
+            clauses.append("COALESCE(review_label, '') = ''")
+        elif reviewed == "disagree":
+            clauses.append(
+                "COALESCE(review_label, '') <> '' AND review_label <> COALESCE(top_group, '')"
+            )
+        if repost == "yes":
+            clauses.append("COALESCE(is_repost, 0) = 1")
+        elif repost == "no":
+            clauses.append("COALESCE(is_repost, 0) = 0")
+        if exported == "unexported":
+            clauses.append("COALESCE(exported_batch_id, '') = ''")
+        elif exported == "exported":
+            clauses.append("COALESCE(exported_batch_id, '') <> ''")
+        if decision:
+            clauses.append("decision = ?")
+            params.append(decision)
         if q:
             like = f"%{q}%"
             clauses.append("(sender_id LIKE ? OR sender_name LIKE ? OR group_name LIKE ?)")
@@ -712,18 +925,24 @@ class Store:
         max_score: float | None = None,
         sort: str = "created_desc",
         include_missing: bool = False,
+        reviewed: str = "",
+        repost: str = "",
+        exported: str = "",
+        decision: str = "",
         limit: int = 60,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         where, params = self._build_image_filter(
             user=user, label=label, status=status, q=q, since=since, until=until,
             min_score=min_score, max_score=max_score, include_missing=include_missing,
+            reviewed=reviewed, repost=repost, exported=exported, decision=decision,
         )
         orders = {
             "created_desc": "created_at DESC, rowid DESC",
             "created_asc": "created_at ASC, rowid ASC",
             "score_desc": "CASE WHEN score IS NULL THEN 1 ELSE 0 END ASC, score DESC, created_at DESC",
             "score_asc": "CASE WHEN score IS NULL THEN 1 ELSE 0 END ASC, score ASC, created_at DESC",
+            "uncertain": "CASE WHEN score IS NULL THEN 1 ELSE 0 END ASC, ABS(score - 0.5) ASC, created_at DESC",
             "sender_asc": "sender_name ASC, created_at DESC",
         }
         order = orders.get(sort, orders["created_desc"])
@@ -750,10 +969,15 @@ class Store:
         min_score: float | None = None,
         max_score: float | None = None,
         include_missing: bool = False,
+        reviewed: str = "",
+        repost: str = "",
+        exported: str = "",
+        decision: str = "",
     ) -> int:
         where, params = self._build_image_filter(
             user=user, label=label, status=status, q=q, since=since, until=until,
             min_score=min_score, max_score=max_score, include_missing=include_missing,
+            reviewed=reviewed, repost=repost, exported=exported, decision=decision,
         )
         with self._lock:
             row = self._conn.execute(
@@ -776,14 +1000,28 @@ class Store:
         since: str = "",
         until: str = "",
         include_missing: bool = True,
+        only_reviewed: bool = False,
+        only_unexported: bool = False,
+        exclude_repost: bool = False,
+        sender_id: str = "",
     ) -> list[dict[str, Any]]:
         if not labels:
             return []
         placeholders = ",".join("?" for _ in labels)
-        clauses = [f"COALESCE(NULLIF(review_label,''), top_group) IN ({placeholders})"]
+        if only_reviewed:
+            clauses = [f"review_label IN ({placeholders})", "status IN ('saved', 'rejected')"]
+        else:
+            clauses = [f"COALESCE(NULLIF(review_label,''), top_group) IN ({placeholders})"]
         params: list[Any] = list(labels)
         if not include_missing:
             clauses.append("COALESCE(stored_path, '') <> ''")
+        if only_unexported:
+            clauses.append("COALESCE(exported_batch_id, '') = ''")
+        if exclude_repost:
+            clauses.append("COALESCE(is_repost, 0) = 0")
+        if sender_id:
+            clauses.append("sender_id = ?")
+            params.append(sender_id)
         if since:
             clauses.append("created_at >= ?")
             params.append(since)
@@ -918,13 +1156,184 @@ class Store:
         os.replace(tmp, self.csv_path)
 
     def count_saved_by_sender(self, sender_id: str) -> int:
-        """Number of accepted images already saved for this publisher."""
+        """Number of non-repost accepted images already saved for this publisher.
+
+        Empty/fallback sender IDs always return 0 to prevent cross-account bleed.
+        Reposted memes/internet pics never penalize the sender; they simply do
+        not count toward original saved credit.
+        """
+        sid = str(sender_id or "").strip()
+        if not sid or sid == "1094950020":
+            return 0
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM images WHERE sender_id = ? AND status = 'saved'",
-                (str(sender_id),),
+                "SELECT COUNT(*) AS n FROM images "
+                "WHERE sender_id = ? AND status = 'saved' AND COALESCE(is_repost, 0) = 0",
+                (sid,),
             ).fetchone()
         return int(row["n"])
+
+    def count_cold_start_by_sender(self, sender_id: str) -> int:
+        sid = str(sender_id or "").strip()
+        if not sid or sid == "1094950020":
+            return 0
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM images WHERE sender_id = ? AND decision = 'cold_start'",
+                (sid,),
+            ).fetchone()
+        return int(row["n"])
+
+    def recent_burst_scores(
+        self,
+        *,
+        sender_id: str,
+        group_id: str,
+        window_sec: int = 60,
+        burst_id: str = "",
+    ) -> list[float]:
+        """Return recent non-repost visual scores from same sender in same group/burst."""
+        sid = str(sender_id or "").strip()
+        gid = str(group_id or "").strip()
+        if not sid or sid == "1094950020":
+            return []
+        with self._lock:
+            if burst_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT DISTINCT i.score FROM image_events e
+                    JOIN images i ON i.id = e.image_id
+                    WHERE e.burst_id = ? AND i.score IS NOT NULL AND COALESCE(i.is_repost, 0) = 0
+                    """,
+                    (burst_id,),
+                ).fetchall()
+                if rows:
+                    return [float(r["score"]) for r in rows]
+            if window_sec <= 0 or not gid:
+                return []
+            cutoff = (datetime.now().astimezone() - timedelta(seconds=window_sec)).isoformat(timespec="seconds")
+            rows = self._conn.execute(
+                """
+                SELECT score FROM images
+                WHERE sender_id = ? AND group_id = ? AND created_at >= ?
+                  AND score IS NOT NULL AND COALESCE(is_repost, 0) = 0
+                """,
+                (sid, gid, cutoff),
+            ).fetchall()
+        return [float(r["score"]) for r in rows]
+
+    def pending_by_sender(self, sender_id: str) -> list[dict[str, Any]]:
+        sid = str(sender_id or "").strip()
+        if not sid or sid == "1094950020":
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM images WHERE sender_id = ? AND status = 'pending' ORDER BY created_at ASC",
+                (sid,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def pending_older_than(self, cutoff_iso: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM images WHERE status = 'pending' AND created_at <= ? ORDER BY created_at ASC LIMIT ?",
+                (cutoff_iso, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def evict_pending_candidate(self, strategy: str = "lowest_score") -> dict[str, Any] | None:
+        order = (
+            "CASE WHEN score IS NULL THEN 0 ELSE score END ASC, created_at ASC"
+            if strategy == "lowest_score"
+            else "created_at ASC"
+        )
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT * FROM images WHERE status = 'pending' ORDER BY {order} LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def transition_pending(
+        self,
+        image_id: str,
+        *,
+        new_status: str,
+        decision: str,
+        decision_detail: str = "",
+        file_name: str | None = None,
+        stored_path: str | None = None,
+        poster_path: str | None = None,
+    ) -> bool:
+        """Atomically transition a pending row to saved/rejected (concurrency-safe)."""
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE images
+                SET status = ?, decision = ?, decision_detail = COALESCE(NULLIF(?, ''), decision_detail),
+                    file_name = COALESCE(?, file_name),
+                    stored_path = COALESCE(?, stored_path),
+                    poster_path = COALESCE(?, poster_path)
+                WHERE id = ? AND status = 'pending'
+                """,
+                (new_status, decision, decision_detail, file_name, stored_path, poster_path, image_id),
+            )
+            if cur.rowcount > 0:
+                self._conn.execute("UPDATE seen SET status = ? WHERE image_id = ?", (new_status, image_id))
+                return True
+        return False
+
+    def create_export_batch(
+        self,
+        *,
+        batch_id: str,
+        mode: str,
+        labels: list[str],
+        only_reviewed: bool,
+        counts: dict[str, int],
+        image_ids: list[str],
+        note: str = "",
+    ) -> None:
+        stamp = now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO export_batches(batch_id, created_at, mode, labels, only_reviewed, counts_json, total_files, note)
+                    VALUES (?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        batch_id, stamp, mode, ",".join(labels), 1 if only_reviewed else 0,
+                        json.dumps(counts, ensure_ascii=False), len(image_ids), note,
+                    ),
+                )
+                if image_ids:
+                    for i in range(0, len(image_ids), 400):
+                        chunk = image_ids[i : i + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        self._conn.execute(
+                            f"UPDATE images SET exported_batch_id=?, exported_at=? WHERE id IN ({ph})",
+                            [batch_id, stamp, *chunk],
+                        )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_export_batches(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM export_batches ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["counts"] = json.loads(item.get("counts_json") or "{}")
+            except Exception:
+                item["counts"] = {}
+            out.append(item)
+        return out
 
     def total_latency_samples(self) -> int:
         with self._lock:

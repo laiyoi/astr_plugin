@@ -24,6 +24,16 @@
     "type": "string",
     "default": ""
   },
+  "forward_platform_id": {
+    "description": "自动转发使用的 AstrBot 平台实例 ID（多 QQ Service 时留空则用 /imgfilter forward_to 记录的机器人）",
+    "type": "string",
+    "default": ""
+  },
+  "forward_self_id": {
+    "description": "自动转发使用的机器人 QQ（多账号时填写；留空则自动选择唯一连接）",
+    "type": "string",
+    "default": ""
+  },
   "hf_repo_id": {
     "description": "Hugging Face 模型仓库",
     "type": "string",
@@ -66,6 +76,55 @@
     "type": "int",
     "default": 3,
     "min": 0
+  },
+  "history_band": {
+    "description": "二分类不确定带宽（阈值 ± band 触发历史策略）",
+    "type": "float",
+    "default": 0.08
+  },
+  "cold_start_saves": {
+    "description": "冷启动放行额度（n_saved=0 且分数≥阈值时最多自动放行张数）",
+    "type": "int",
+    "default": 1,
+    "min": 0
+  },
+  "pending_ttl_hours": {
+    "description": "待观察超时兜底小时数（0 关闭）",
+    "type": "int",
+    "default": 72,
+    "min": 0
+  },
+  "pending_evict": {
+    "description": "pending 满额淘汰策略（lowest_score / oldest / reject_new）",
+    "type": "string",
+    "default": "lowest_score"
+  },
+  "dhash_dedupe": {
+    "description": "启用感知哈希 dHash 近似去重（防压缩/转码重复）",
+    "type": "bool",
+    "default": true
+  },
+  "dhash_threshold": {
+    "description": "dHash 汉明距离去重阈值（越小越严，建议 4-6）",
+    "type": "int",
+    "default": 5,
+    "min": 0
+  },
+  "repost_auto_downgrade": {
+    "description": "跨群跨人疑似网图自动从已收藏降级为 pending 待审核",
+    "type": "bool",
+    "default": false
+  },
+  "burst_window_sec": {
+    "description": "同发送者同群连发上下文时间窗（秒）",
+    "type": "int",
+    "default": 60,
+    "min": 0
+  },
+  "burst_boost_delta": {
+    "description": "同批高分原创图正向提拉幅度（仅提拉不降权）",
+    "type": "float",
+    "default": 0.06
   },
   "save_pending": {
     "description": "缓存 suspicious 图片",
