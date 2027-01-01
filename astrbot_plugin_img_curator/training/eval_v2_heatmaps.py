@@ -45,9 +45,14 @@ def compose_panel(tiles: list[tuple[str, Image.Image]], footer: str = "") -> Ima
     return canvas
 
 
-def _norm_grid(vals: np.ndarray, grid: int) -> np.ndarray:
+def _norm_grid(vals: np.ndarray, grid: int, clip_pct: float | None = None) -> np.ndarray:
     cam = np.asarray(vals, dtype=np.float32).reshape(grid, grid)
     cam = cam - cam.min()
+    if clip_pct is not None and 0.0 < clip_pct < 100.0:
+        hi = float(np.percentile(cam, clip_pct))
+        if hi > 0:
+            cam = np.clip(cam, 0.0, hi) / hi
+            return cam
     mx = float(cam.max())
     if mx > 0:
         cam = cam / mx
@@ -103,7 +108,7 @@ def extract_siglip_maps(
         m = m / m.sum(axis=-1, keepdims=True)
         roll = m @ roll
     roll_map = w_pool @ roll  # [N]
-    return _norm_grid(w_pool, grid), _norm_grid(roll_map, grid)
+    return _norm_grid(w_pool, grid, clip_pct=95.0), _norm_grid(roll_map, grid, clip_pct=95.0)
 
 
 @torch.no_grad()
@@ -112,38 +117,41 @@ def occlusion_map_grid(
     tensor: torch.Tensor,
     device: torch.device,
     *,
+    fill_tensor: torch.Tensor,
     grid: int = 14,
     target_class: int = 1,
     batch_size: int = 64,
 ) -> np.ndarray:
-    """14x14 occlusion sensitivity: drop in P(target_class) when each 16x16 patch is masked."""
+    """14x14 occlusion sensitivity: drop in logit margin when each 16x16 patch is masked with Letterbox fill."""
     model.eval()
     base_x = tensor.to(device)
-    base_p = float(torch.softmax(model(base_x).float(), dim=-1)[0, target_class].item())
+    base_logits = model(base_x).float()
+    other_class = 1 - target_class
+    base_margin = float((base_logits[0, target_class] - base_logits[0, other_class]).item())
     _, _, H, W = base_x.shape
     ph, pw = H // grid, W // grid
+    fill_val = fill_tensor.to(device).view(1, 3, 1, 1)
 
-    drops = np.zeros(grid * grid, dtype=np.float32)
     patches = []
     for r in range(grid):
         for c in range(grid):
             occ = base_x.clone()
-            occ[:, :, r * ph : (r + 1) * ph, c * pw : (c + 1) * pw] = 0.0
+            occ[:, :, r * ph : (r + 1) * ph, c * pw : (c + 1) * pw] = fill_val
             patches.append(occ)
     all_occ = torch.cat(patches, dim=0)
-    probs = []
+    margins = []
     for i in range(0, len(all_occ), batch_size):
-        logits = model(all_occ[i : i + batch_size])
-        p = torch.softmax(logits.float(), dim=-1)[:, target_class].cpu().numpy()
-        probs.append(p)
-    occ_p = np.concatenate(probs)
-    drops = np.maximum(0.0, base_p - occ_p)
+        logits = model(all_occ[i : i + batch_size]).float()
+        m = (logits[:, target_class] - logits[:, other_class]).cpu().numpy()
+        margins.append(m)
+    occ_margin = np.concatenate(margins)
+    drops = np.maximum(0.0, base_margin - occ_margin)
     return _norm_grid(drops, grid)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--run-dir", type=Path, default=TRAINING_DIR / "runs" / "taste_siglip_v2")
+    parser.add_argument("--run-dir", type=Path, default=TRAINING_DIR / "runs" / "taste_siglip_v2_1")
     parser.add_argument("--per-group", type=int, default=4)
     parser.add_argument("--alpha", type=float, default=0.45)
     args = parser.parse_args()
@@ -153,6 +161,8 @@ def main() -> None:
     mcfg = json.loads((args.run_dir / "model_config.json").read_text(encoding="utf-8"))
     ecfg = ckpt["exp"]
     threshold = float(mcfg["threshold"])
+    version = str(mcfg.get("version", "2.1.0"))
+    fill_rgb = tuple(int(c) for c in mcfg.get("letterbox_fill", [124, 116, 104]))
 
     model = FlexibleClassifier(
         ecfg["backbone"],
@@ -163,9 +173,11 @@ def main() -> None:
     model.load_state_dict(ckpt["model"])
     model.eval()
 
-    lb = LetterboxResize(ecfg["image_size"])
+    lb = LetterboxResize(ecfg["image_size"], fill=fill_rgb)
     mean = np.array(mcfg["mean"], dtype=np.float32).reshape(3, 1, 1)
     std = np.array(mcfg["std"], dtype=np.float32).reshape(3, 1, 1)
+    fill_norm = ((np.array(fill_rgb, dtype=np.float32) / 255.0).reshape(3, 1, 1) - mean) / std
+    fill_tensor = torch.from_numpy(fill_norm.reshape(3))
 
     def to_tensor(pil_lb: Image.Image) -> torch.Tensor:
         arr = np.asarray(pil_lb, dtype=np.float32).transpose(2, 0, 1) / 255.0
@@ -211,7 +223,14 @@ def main() -> None:
             pool_cam, roll_cam = extract_siglip_maps(model, tensor, device)
             # Occlusion for predicted class (1=collect for collect predictions, 0=skip for skip predictions)
             target_cls = rec["pred"]
-            occ_cam = occlusion_map_grid(model, tensor, device, grid=14, target_class=target_cls)
+            occ_cam = occlusion_map_grid(
+                model,
+                tensor,
+                device,
+                fill_tensor=fill_tensor,
+                grid=14,
+                target_class=target_cls,
+            )
 
             # Upscale to 336x336 for crisp panel viewing
             view_img = pil_lb.resize((336, 336), Image.Resampling.BICUBIC)
@@ -259,12 +278,12 @@ def main() -> None:
                 f"<img src='{m['file']}'></div>"
             )
     html = (
-        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>SigLIP-B/16 v2 注意力与遮挡热力图</title>"
+        f"<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>SigLIP-B/16 v{version} 注意力与遮挡热力图</title>"
         "<style>body{margin:20px;background:#0d1117;color:#e6edf3;font:14px/1.5 system-ui}h1{font-size:20px}h2{margin-top:28px;border-bottom:1px solid #30363d;padding-bottom:6px;font-size:16px}"
         ".card{margin:14px 0;background:#161b22;border:1px solid #30363d;border-radius:10px;padding:10px}"
         ".cap{margin-bottom:8px;color:#8b949e;font-size:13px}.cap b{color:#e6edf3}img{max-width:100%;height:auto;border-radius:6px}</style></head><body>"
-        f"<h1>SigLIP-B/16 v2 注意力分布与 14×14 遮挡敏感性报告（threshold={threshold:.4f}）</h1>"
-        "<p style='color:#8b949e'>从左到右：1. Letterbox 原图 ｜ 2. AttnPool 精确池化权重 ｜ 3. 后4层 Rollout ｜ 4. 14×14 遮挡敏感性（亮 = 驱动该预测类别的关键区域）</p>"
+        f"<h1>SigLIP-B/16 v{version} 注意力分布与 14×14 遮挡敏感性报告（threshold={threshold:.4f}）</h1>"
+        "<p style='color:#8b949e'>从左到右：1. Letterbox 原图 ｜ 2. AttnPool 精确池化权重（95分位截断） ｜ 3. 后4层 Rollout（95分位截断） ｜ 4. 14×14 遮挡 Logit Margin 跌幅（亮 = 驱动该预测类别的关键区域，遮挡色对齐 Letterbox fill）</p>"
         + "\n".join(cards_html)
         + "</body></html>"
     )

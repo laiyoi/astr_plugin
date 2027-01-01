@@ -48,16 +48,17 @@
 
 ## 4. 后续模型优化待办
 
-1. **已验证完成（v2.0.0 已发布至 `laiyoi/femboydetector`）**：
-   - `T1_siglip_b16_uf4_lr15e6`（`lr_backbone=1.5e-5`，解冻 4 层，Letterbox 224）：端到端 FP32 ONNX 测试 **PR-AUC 0.9762 / ROC-AUC 0.9784 / Precision 95.12% / Recall 93.35% / F1 0.9423**（FP=18, FN=25），4 线程 CPU 67.6 ms/张；
+1. **已验证完成（v2.2.0 已发布至 `laiyoi/femboydetector`）**：
+   - **v2.2.0**（基于 v2.1.0 + 2-fold OOF 错题挖掘 + 262 张手涂绿画笔 `attn_pool` 注意力引导 + 2× FN 惩罚，`threshold=0.55, history_band=0.15`）：端到端 FP32 ONNX 盲测（901 张）**PR-AUC 0.9883 / ROC-AUC 0.9932 / `@val-P95` Precision 95.79% / Recall 98.27% / F1 0.9701**（FP=15, FN=6；下界 `0.40` 处硬 FN 仅 3 / Recall 99.1%），parity `4.29e-6`，CPU 40.3 ms/张；
+   - *(历史基线 v2.1.0)* 复核清洗 + 同视频帧间 dHash 去重：盲测（901 张）**PR-AUC 0.9800 / ROC-AUC 0.9917 / P 95.52% / R 98.27% / F1 0.9688**（FP=16, FN=6）；
+   - *(历史基线 v2.0.0)* `T1_siglip_b16_uf4_lr15e6`（未应用复核清洗与视频帧去重）：端到端 FP32 ONNX 测试（938 张）**PR-AUC 0.9762 / ROC-AUC 0.9784 / Precision 95.12% / Recall 93.35% / F1 0.9423**（FP=18, FN=25），4 线程 CPU 67.6 ms/张；
    - INT8 动态量化实测掉点严重（PR-AUC 0.7702），已放弃，线上保持 FP32；
-   - **方案 A（单主干双头）实测结论**：共享后 4 层主干时，粗筛头与细分头在难负样本上梯度方向相反，盲测 F1 0.9227 低于单头 v2（0.9423）。后续若做两阶段细分，改走 **方案 B（独立两模型串联：18ms 轻量 224 粗筛 + 384px 独立专精细分模型）**。
-2. **四角平台水印检测（待后续设计）**：
-   - 优先检测图片四角是否存在社交/搬运平台水印（如小红书、微博、抖音、快手、推特等角标/ID 水印，作为疑似网图或 `skip` 强特征）；
-   - **白名单豁免**：图片底部的**手机相机水印**（如小米/徕卡、OPPO/哈苏、vivo/蔡司、华为/XMAGE、iQOO 底部相机信息条）属于原图自拍正常特征，**不影响收藏**，不能误伤。
+   - **方案 A（单主干双头）实测结论**：共享后 4 层主干时，粗筛头与细分头在难负样本上梯度方向相反，盲测 F1 0.9227 低于单头 v2（0.9423），已放弃。
+2. **四角平台水印检测（✅ 已实现 `core/watermark.py`）**：
+   - 采用四角 2×2 拼接单次 `rapidocr-onnxruntime` OCR（仅对视觉模型未拒收的候选图触发）；明确平台名直接 `watermark_skip`，弱信号角落 `@ID` 转 `watermark_pending` 人工确认；
+   - **白名单豁免**：底部全宽白/黑手机相机条几何检测 + 品牌/光学参数白名单（小米/徕卡、OPPO/哈苏、vivo/蔡司、华为/XMAGE、iQOO 等）；240 张真实抽检 0 误杀自拍、成功豁免 8 张相机水印。
 3. **预处理与去重改进**：
-   - `prepare_bench_dataset.py` 增加**同视频内帧间 dHash 去重**（避免静止视频抽出 4 张几乎相同的帧拉偏训练/评估权重）；
-   - `visual_dedupe.py` 对 GIF 改取中段非空白帧（避免黑屏/白屏首帧误聚）。
-4. **第二阶段（可选）**：
-   - 评估 **方案 B（轻量 224 粗筛 + 384px 独立细分）** 对“同穿搭难负样本”误判率的压降；
-   - 结合 `EVIDENCE_SUPERVISION_PLAN.md` 的 Contradict 反证区域监督（仅在难负样本增补后仍存在关注偏移时启用）。
+   - ~~`prepare_bench_dataset.py` 增加**同视频内帧间 dHash 去重**~~（✅ 已完成，默认 `dhash <= 4`，v2.1 重建跳过 943 张重复帧）；
+   - ~~`visual_dedupe.py` 对 GIF 改取中段非空白帧~~（✅ 已完成，`pick_gif_nonblank_frame()`）。
+4. **注意力引导微调（✅ 已落地 v2.2.0）**：
+   - 通过 `box_annotator_webui.py`（绿画笔 Focus 标注）+ `mine_oof_mistakes.py`（2-fold OOF 错题挖掘）+ `train_siglip_attn_guided.py`（直接监督 SigLIP `attn_pool` 14×14 空间权重 + 2× FN 惩罚），零新增推理参数下将盲测 PR-AUC 提升至 **0.9883** / ROC-AUC **0.9932** / `@val-P95` F1 **0.9701**。

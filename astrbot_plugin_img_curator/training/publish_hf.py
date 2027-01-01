@@ -38,7 +38,7 @@ from pathlib import Path
 
 TRAINING = Path(__file__).resolve().parent
 PLUGIN_ROOT = TRAINING.parent
-RUN = TRAINING / "runs" / "taste_siglip_v2"
+RUN = TRAINING / "runs" / "taste_siglip_v2_2_fn"
 CKPT = RUN / "ckpt" / "best.pt"
 DEPLOY = RUN / "deploy"
 ONNX = DEPLOY / "taste_classifier.onnx"
@@ -59,62 +59,62 @@ tags:
   - astrbot
 ---
 
-# femboydetector (AstrBot Img Curator Taste SigLIP v2)
+# femboydetector（AstrBot 图片筛选插件 · SigLIP v2.2 审美二分类模型）
 
-The repo name is a joke; the model does not detect femboys, gender or identity.
-It is a binary "taste" classifier used by the AstrBot image-curator plugin to
-decide whether a picture/video frame is worth collecting. It must not be used to
-infer anything about real people.
+仓库名纯属玩梗，本模型**不用于**检测任何性别、身份或个人特征。
+它仅是 AstrBot 图片筛选插件（`astrbot_plugin_img_curator`）使用的个人审美二分类模型，用于判断群聊中的图片/视频帧是否值得收藏，严禁用于推断真实人物属性。
 
 ```text
-0 skip       do not collect
-1 collect    collect
+0 skip       不收藏
+1 collect    收藏
 ```
 
-Architecture: SigLIP ViT-B/16 (`vit_base_patch16_siglip_224`) with the last 4
-transformer blocks unfrozen + LayerNorm + Dropout(0.2) + Linear(768, 2).
-Trained on a visually deduplicated dataset (5,415 unique items) using full-frame
-Letterbox preprocessing so aspect ratio, full-body composition, and social-media
-screenshot UI/text borders are preserved.
+## 模型架构与训练
 
-- Input: `[1, 3, 224, 224]` float32, mean `[0.5, 0.5, 0.5]`, std `[0.5, 0.5, 0.5]`
-- Output: `logits [1, 2]`
-- `class_names = ["skip", "collect"]`, `positive_class_index = 1`
-- `collect` threshold: from `model_config.json` (calibrated on validation)
-- Test metrics (938 blind test images, end-to-end ONNX): PR-AUC `0.9762`,
-  ROC-AUC `0.9784`, Precision `95.12%`, Recall `93.35%`, F1 `0.9423`
+- **主干网络**：SigLIP ViT-B/16（`vit_base_patch16_siglip_224`），解冻最后 4 个 Transformer Block + `attn_pool` + `LayerNorm + Dropout(0.2) + Linear(768, 2)`；
+- **全图 Letterbox 预处理**：完整保留纵横比、全身构图以及社交软件截图的上下文字/UI 边框；
+- **v2.2.0 升级要点**：
+  - 全量视觉去重数据（5,415 个去重源）+ 290 张全库误判人工复核清洗 + 同视频帧间 dHash 去重；
+  - 2-fold 折外错题挖掘 + **262 张人工绿画笔 `attn_pool` 14×14 空间注意力引导** + **2× FN 惩罚**（零新增推理参数，ONNX 体积与延迟不变）。
 
-## Preprocessing (must match `inference.py`)
+## 输入输出与指标
+
+- **输入**：`[1, 3, 224, 224]` float32，均值 `[0.5, 0.5, 0.5]`，标准差 `[0.5, 0.5, 0.5]`
+- **输出**：`logits [1, 2]`（`class_names = ["skip", "collect"]`，`positive_class_index = 1`）
+- **线上阈值策略**：`threshold = 0.55`、`history_band = 0.15`（`P >= 0.70` 直接收藏，精确率 95.8%；`0.40 <= P < 0.70` 走不确定带上下文规则）
+- **盲测指标**（901 张独立测试集，端到端 FP32 ONNX 实测）：
+  - **PR-AUC**：`0.9883` ｜ **ROC-AUC**：`0.9932`
+  - **`@val-P95`**：Precision `95.79%` / Recall `98.27%` / F1 `0.9701`（FP=15, FN=6）
+  - **不确定带下界 `0.40`**：Recall `99.1%`（直接硬漏 FN 仅 3 张）
+
+## 预处理规范（需与 `inference.py` 严格一致）
 
 ```text
-RGB (EXIF transposed)
--> letterbox aspect-preserving resize to 224x224, bicubic, pad fill [124, 116, 104]
--> /255
--> normalize mean [0.5, 0.5, 0.5], std [0.5, 0.5, 0.5]
+RGB（EXIF 方向校正）
+-> Letterbox 等比缩放并填充至 224x224（bicubic，填充色 [124, 116, 104]）
+-> 除以 255
+-> 按 mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5] 归一化
 -> NCHW float32
 ```
 
-## Context-aware uncertain band
+## 上下文不确定带决策
 
-Uncertain predictions (`threshold - band < P(collect) < threshold + band`) are
-resolved outside the visual model by publisher original-saved history, cold-start
-seed, burst boost, and cross-group repost detection.
+落在不确定带（`threshold - band < P(collect) < threshold + band`）内的图片，在视觉模型之外结合发送者原创历史收藏数、冷启动额度、同批连发正向提拉、跨群跨人疑似网图检测与四角平台水印检测（豁免底部手机相机水印）综合裁决。
 
-## Files
+## 仓库文件说明
 
-- `best.pt` - PyTorch checkpoint (state dict, class names, training config)
-- `taste_classifier.onnx` - FP32 fixed-shape ONNX (opset 17) for CPU inference
-- `model_config.json` - preprocessing (`preprocess_mode: "letterbox"`), class order, threshold, policy
-- `inference.py` - onnxruntime CPU inference (`TasteClassifier`)
-- `evaluation_test.json` - blind test-split metrics
-- `onnx_parity.json` - PyTorch vs ONNX parity check (`allclose: true`)
+- `best.pt` — PyTorch 训练权重（含类别名、阈值与训练配置，线上推理无需下载）
+- `taste_classifier.onnx` — FP32 固定尺寸 ONNX（opset 17），用于 CPU 推理
+- `model_config.json` — 预处理参数（`preprocess_mode: "letterbox"`）、类别顺序、阈值与策略配置
+- `inference.py` — 纯 CPU `onnxruntime` 推理封装（`TasteClassifier`）
+- `evaluation_test.json` — 盲测集评估指标
+- `onnx_parity.json` — PyTorch 与 ONNX 数值一致性校验（`allclose: true`）
 
-Runtime dependencies: `onnxruntime`, `numpy`, `Pillow` only - no torch needed.
+线上推理仅依赖 `onnxruntime`、`numpy`、`Pillow`，无需安装 PyTorch。
 
-## Privacy
+## 隐私声明
 
-Released without any training images, dataset files, QQ numbers, group IDs or
-nicknames.
+本仓库不包含任何训练图片、数据集文件、QQ 号、群号或昵称信息。
 """
 
 

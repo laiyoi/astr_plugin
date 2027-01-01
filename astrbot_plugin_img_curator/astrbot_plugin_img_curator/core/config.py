@@ -99,6 +99,9 @@ class PluginConfig:
     burst_window_sec: int
     burst_boost_delta: float
     burst_min_high_count: int
+    watermark_detect: bool
+    watermark_strong_action: str
+    watermark_weak_action: str
     data_dir: Path
     save_dir: Path
     pending_dir: Path
@@ -168,6 +171,9 @@ class PluginConfig:
             burst_window_sec=_int(raw, "burst_window_sec", 60, 0, 600),
             burst_boost_delta=_float(raw, "burst_boost_delta", 0.06, 0.0, 0.3),
             burst_min_high_count=_int(raw, "burst_min_high_count", 2, 1, 20),
+            watermark_detect=_bool(raw, "watermark_detect", True),
+            watermark_strong_action=str(raw.get("watermark_strong_action", "skip") or "skip").strip().lower(),
+            watermark_weak_action=str(raw.get("watermark_weak_action", "pending") or "pending").strip().lower(),
             data_dir=data_dir,
             save_dir=_path(raw, "save_dir", data_dir / "images"),
             pending_dir=_path(raw, "pending_dir", data_dir / "pending"),

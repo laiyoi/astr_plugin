@@ -126,6 +126,21 @@
     "type": "float",
     "default": 0.06
   },
+  "watermark_detect": {
+    "description": "启用四角社交平台水印检测（自动豁免底部手机相机水印，仅对候选图触发）",
+    "type": "bool",
+    "default": true
+  },
+  "watermark_strong_action": {
+    "description": "明确平台水印（小红书/抖音/微博/快手等）处置方式（skip / pending / ignore）",
+    "type": "string",
+    "default": "skip"
+  },
+  "watermark_weak_action": {
+    "description": "角落 @ID 弱水印信号处置方式（pending / skip / ignore）",
+    "type": "string",
+    "default": "pending"
+  },
   "save_pending": {
     "description": "缓存 suspicious 图片",
     "type": "bool",

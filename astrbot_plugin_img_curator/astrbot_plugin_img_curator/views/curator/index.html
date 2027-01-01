@@ -242,7 +242,7 @@ const $=id=>document.getElementById(id);
 const LABELS={collect:'collect',suspicious:'suspicious',skip:'skip',unlabeled:'unlabeled'};
 const LABEL_CN={collect:'收藏',suspicious:'可疑',skip:'跳过',unlabeled:'未标注'};
 const S={route:'images',items:[],total:0,limit:24,offset:0,selected:new Set(),pending:new Set(),filters:{user:'',q:'',label:'',status:'',since:'',until:'',min_score:'',max_score:'',reviewed:'',repost:'',exported:'',sort:'created_desc'},quick:'all',seq:0,reviewIdx:0,rankingBoard:'count',rankOffset:0,rankRows:[],legacyUnknown:0,exportLabels:new Set(['collect','skip']),busy:false,batchBusy:false};
-const DEC_CN={model_collect:'模型收藏',model_skip:'模型跳过',history_save:'历史放行',history_pending:'待观察',history_skip:'历史拒绝',cold_start:'冷启动',burst_boost:'同批提拉',ttl_save:'TTL放行',ttl_skip:'TTL淘汰',evicted:'容量淘汰',no_sender:'无发送者',repost_flagged:'疑似网图降级',human_collect:'人工确认',human_skip:'人工跳过'};
+const DEC_CN={model_collect:'模型收藏',model_skip:'模型跳过',history_save:'历史放行',history_pending:'待观察',history_skip:'历史拒绝',cold_start:'冷启动',burst_boost:'同批提拉',ttl_save:'TTL放行',ttl_skip:'TTL淘汰',evicted:'容量淘汰',no_sender:'无发送者',repost_flagged:'疑似网图降级',watermark_skip:'平台水印跳过',watermark_pending:'疑似角标待审',human_collect:'人工确认',human_skip:'人工跳过'};
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtDate(v){if(!v)return '—';const d=new Date(v);if(Number.isNaN(d.getTime()))return esc(v);return d.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}
 function fmtBytes(n){if(n==null)return '—';if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';if(n<1073741824)return (n/1048576).toFixed(1)+' MB';return (n/1073741824).toFixed(2)+' GB'}

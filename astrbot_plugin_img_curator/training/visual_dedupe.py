@@ -53,6 +53,34 @@ def hamming(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
+def pick_gif_nonblank_frame(img: Image.Image, min_std: float = 12.0) -> Image.Image:
+    """Pick a non-blank middle frame for animated GIFs to avoid black/white first-frame collisions."""
+    n_frames = int(getattr(img, "n_frames", 1) or 1)
+    if n_frames <= 1:
+        return img
+    candidates = []
+    for idx in (n_frames // 2, n_frames // 3, (2 * n_frames) // 3, n_frames // 4, (3 * n_frames) // 4, 0):
+        idx = max(0, min(n_frames - 1, idx))
+        if idx not in candidates:
+            candidates.append(idx)
+    best_frame: Image.Image | None = None
+    best_std = -1.0
+    for idx in candidates:
+        try:
+            img.seek(idx)
+            frame = img.convert("RGB")
+            gray = np.asarray(frame.convert("L").resize((32, 32), Image.Resampling.BILINEAR), dtype=np.float32)
+            std = float(gray.std())
+            if std >= min_std:
+                return frame
+            if std > best_std:
+                best_std = std
+                best_frame = frame
+        except EOFError:
+            continue
+    return best_frame if best_frame is not None else img.convert("RGB")
+
+
 def letterbox_rgb(img: Image.Image, size: int = 224) -> Image.Image:
     img = ImageOps.exif_transpose(img).convert("RGB")
     w, h = img.size
@@ -249,7 +277,8 @@ def extract_visual_features(
             item["height"] = 0
             continue
         try:
-            with Image.open(vpath) as im:
+            with Image.open(vpath) as raw_im:
+                im = pick_gif_nonblank_frame(raw_im) if Path(vpath).suffix.lower() == ".gif" else raw_im
                 im.load()
                 w, h = im.size
                 item["width"] = w

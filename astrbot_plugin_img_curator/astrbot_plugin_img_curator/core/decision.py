@@ -14,6 +14,7 @@ from typing import Any
 
 from .config import PluginConfig
 from .model import TasteResult
+from .watermark import WatermarkResult
 
 
 @dataclass(frozen=True)
@@ -102,3 +103,28 @@ def evaluate_decision(
     if cfg.save_pending:
         return DecisionOutcome("pending", "suspicious", "history_pending", detail)
     return DecisionOutcome("rejected", "suspicious", "history_skip", detail)
+
+
+def apply_watermark_override(
+    outcome: DecisionOutcome,
+    wm: WatermarkResult,
+    cfg: PluginConfig,
+) -> DecisionOutcome:
+    """Apply corner platform watermark decision override while preserving camera exemptions."""
+    detail = dict(outcome.detail)
+    detail["watermark"] = wm.to_dict()
+    if wm.severity == "none" or outcome.status == "rejected":
+        return DecisionOutcome(outcome.status, outcome.top_group, outcome.decision, detail)
+
+    action = (
+        cfg.watermark_strong_action
+        if wm.severity == "strong"
+        else cfg.watermark_weak_action
+    )
+    if action == "skip":
+        return DecisionOutcome("rejected", "skip", "watermark_skip", detail)
+    if action == "pending":
+        if cfg.save_pending:
+            return DecisionOutcome("pending", "suspicious", "watermark_pending", detail)
+        return DecisionOutcome("rejected", "suspicious", "watermark_skip", detail)
+    return DecisionOutcome(outcome.status, outcome.top_group, outcome.decision, detail)

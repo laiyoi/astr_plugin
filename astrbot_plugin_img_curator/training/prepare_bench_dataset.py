@@ -46,11 +46,32 @@ def pick_gif_frame(img: Image.Image) -> Image.Image:
     return img.copy()
 
 
-def extract_video_frames(video_path: Path, max_frames: int = 4) -> list[Image.Image]:
+def compute_dhash(img: Image.Image, hash_size: int = 8) -> int:
+    gray = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
+    px = list(gray.get_flattened_data() if hasattr(gray, "get_flattened_data") else gray.getdata())
+    w = hash_size + 1
+    bits = 0
+    for y in range(hash_size):
+        row = y * w
+        for x in range(hash_size):
+            bits = (bits << 1) | (1 if px[row + x + 1] > px[row + x] else 0)
+    return bits
+
+
+def hamming(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+def extract_video_frames(
+    video_path: Path,
+    max_frames: int = 4,
+    dhash_threshold: int = 4,
+) -> tuple[list[Image.Image], int]:
     frames: list[Image.Image] = []
+    skipped_dups = 0
     with tempfile.TemporaryDirectory() as tmp:
         out_pat = str(Path(tmp) / "f_%03d.jpg")
-        # Sample ~1 fps, max 16s, then pick evenly spaced up to max_frames
+        # Sample ~1 fps, max 16s, dedupe near-identical frames via dHash, then pick evenly spaced up to max_frames
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -68,32 +89,50 @@ def extract_video_frames(video_path: Path, max_frames: int = 4) -> list[Image.Im
         ]
         res = subprocess.run(cmd, capture_output=True)
         if res.returncode != 0:
-            return frames
+            return frames, skipped_dups
         cand = sorted(Path(tmp).glob("f_*.jpg"))
         if not cand:
-            return frames
-        if len(cand) > max_frames:
-            idxs = [int(round(i * (len(cand) - 1) / (max_frames - 1))) for i in range(max_frames)]
-            cand = [cand[i] for i in idxs]
+            return frames, skipped_dups
+
+        unique_frames: list[Image.Image] = []
+        kept_hashes: list[int] = []
         for fp in cand:
             try:
                 with Image.open(fp) as im:
                     im.load()
-                    frames.append(im.copy())
+                    rgb = im.convert("RGB")
             except Exception:
                 continue
-    return frames
+            if dhash_threshold >= 0:
+                h = compute_dhash(rgb)
+                if any(hamming(h, prev) <= dhash_threshold for prev in kept_hashes):
+                    skipped_dups += 1
+                    continue
+                kept_hashes.append(h)
+            unique_frames.append(rgb)
+
+        if len(unique_frames) > max_frames:
+            idxs = [int(round(i * (len(unique_frames) - 1) / (max_frames - 1))) for i in range(max_frames)]
+            frames = [unique_frames[i] for i in idxs]
+        else:
+            frames = unique_frames
+    return frames, skipped_dups
 
 
-def process_one(task: tuple[Path, str, str, Path, int, int]) -> tuple[str, str, int, str | None]:
-    src, split, label, out_root, max_side, video_frames = task
+def process_one(task: tuple[Path, str, str, Path, int, int, int]) -> tuple[str, str, int, int, str | None]:
+    src, split, label, out_root, max_side, video_frames, video_dhash_threshold = task
     out_dir = out_root / split / label
     stem = src.stem[:20]
     ext = src.suffix.lower()
     saved = 0
+    skipped_dups = 0
     try:
         if ext in VIDEO_EXTS:
-            frames = extract_video_frames(src, max_frames=video_frames)
+            frames, skipped_dups = extract_video_frames(
+                src,
+                max_frames=video_frames,
+                dhash_threshold=video_dhash_threshold,
+            )
             for idx, frame in enumerate(frames):
                 im = resize_longest(frame, max_side)
                 dst = out_dir / f"{stem}_v{idx:02d}.jpg"
@@ -106,9 +145,9 @@ def process_one(task: tuple[Path, str, str, Path, int, int]) -> tuple[str, str, 
                 dst = out_dir / f"{stem}.jpg"
                 im.save(dst, format="JPEG", quality=95)
                 saved = 1
-        return split, label, saved, None
+        return split, label, saved, skipped_dups, None
     except Exception as exc:
-        return split, label, 0, f"{src}: {exc}"
+        return split, label, 0, skipped_dups, f"{src}: {exc}"
 
 
 def main() -> None:
@@ -120,6 +159,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-side", type=int, default=448)
     parser.add_argument("--video-frames", type=int, default=4)
+    parser.add_argument(
+        "--video-dhash-threshold",
+        type=int,
+        default=4,
+        help="Skip intra-video frames with dHash Hamming distance <= threshold (-1 disables)",
+    )
     parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
 
@@ -130,7 +175,7 @@ def main() -> None:
             (args.out_dir / split / lbl).mkdir(parents=True, exist_ok=True)
 
     rng = random.Random(args.seed)
-    tasks: list[tuple[Path, str, str, Path, int, int]] = []
+    tasks: list[tuple[Path, str, str, Path, int, int, int]] = []
     source_counts: dict[str, dict[str, int]] = {s: {l: 0 for l in LABELS} for s in ("train", "val", "test")}
 
     for lbl in LABELS:
@@ -151,19 +196,27 @@ def main() -> None:
         for split, flist in (("train", train_files), ("val", val_files), ("test", test_files)):
             source_counts[split][lbl] = len(flist)
             for fp in flist:
-                tasks.append((fp, split, lbl, args.out_dir, args.max_side, args.video_frames))
+                tasks.append(
+                    (fp, split, lbl, args.out_dir, args.max_side, args.video_frames, args.video_dhash_threshold)
+                )
 
     t0 = time.time()
     frame_counts: dict[str, dict[str, int]] = {s: {l: 0 for l in LABELS} for s in ("train", "val", "test")}
+    video_dup_frames_skipped = 0
     errors: list[str] = []
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for i, (split, lbl, saved, err) in enumerate(pool.map(process_one, tasks), 1):
+        for i, (split, lbl, saved, skipped_dups, err) in enumerate(pool.map(process_one, tasks), 1):
             frame_counts[split][lbl] += saved
+            video_dup_frames_skipped += skipped_dups
             if err:
                 errors.append(err)
             if i % 1000 == 0 or i == len(tasks):
-                print(f"[prep] {i}/{len(tasks)} sources processed in {time.time()-t0:.1f}s (errors: {len(errors)})", flush=True)
+                print(
+                    f"[prep] {i}/{len(tasks)} sources processed in {time.time()-t0:.1f}s "
+                    f"(video_dup_skipped: {video_dup_frames_skipped}, errors: {len(errors)})",
+                    flush=True,
+                )
 
     report = {
         "clean_dir": str(args.clean_dir),
@@ -171,6 +224,8 @@ def main() -> None:
         "seed": args.seed,
         "max_side": args.max_side,
         "video_frames": args.video_frames,
+        "video_dhash_threshold": args.video_dhash_threshold,
+        "video_dup_frames_skipped": video_dup_frames_skipped,
         "source_counts": source_counts,
         "frame_counts": frame_counts,
         "error_count": len(errors),

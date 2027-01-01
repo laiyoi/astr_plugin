@@ -14,12 +14,13 @@ from typing import Any
 from PIL import Image
 
 from .config import PluginConfig
-from .decision import DecisionOutcome, evaluate_decision
+from .decision import DecisionOutcome, apply_watermark_override, evaluate_decision
 from .model import ModelUnavailable, TasteOnnxModel, TasteResult
 from .phash import compute_dhash
 from .sources import ImageFetchError, ImageFetcher, sanitize_image
 from .store import Store
 from .video import FrameExtractionError, extract_frames
+from .watermark import CornerWatermarkDetector
 
 
 @dataclass
@@ -55,6 +56,7 @@ class CuratorPipeline:
             min_side=cfg.min_image_side,
             timeout_sec=cfg.image_download_timeout_sec,
         )
+        self._watermark = CornerWatermarkDetector()
 
     async def start(self) -> None:
         if self._queue is not None:
@@ -572,6 +574,26 @@ class CuratorPipeline:
         frame_time: float | None,
     ) -> None:
         outcome = self._decision_outcome(job, result)
+        if (
+            self.cfg.watermark_detect
+            and source_type == "image"
+            and outcome.status != "rejected"
+        ):
+            try:
+                wm = await asyncio.to_thread(self._watermark.detect_path, source_path)
+                outcome = apply_watermark_override(outcome, wm, self.cfg)
+                if wm.severity != "none":
+                    self.logger.info(
+                        "四角水印命中 sha=%s severity=%s platform=%s corner=%s text=%r -> %s",
+                        sha256[:12],
+                        wm.severity,
+                        wm.platform,
+                        wm.corner,
+                        wm.matched_text,
+                        outcome.decision,
+                    )
+            except Exception:
+                self.logger.exception("四角水印检测异常，继续沿用视觉判定: %s", sha256[:12])
         status = outcome.status
         if status == "rejected":
             self.store.mark_seen(

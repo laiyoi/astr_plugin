@@ -8,9 +8,10 @@
 ## 当前已完成基线（已上线并验证）
 
 - **代码仓库**：本地 `k:\astr_plugin` 与 `192.168.1.151:/home/laiyoi/astr_plugin` 及 GitHub `origin/main` 已同步（Docker 容器 `astrbot` 已重启并健康运行）。
-- **线上模型 v2.0.0**（https://huggingface.co/laiyoi/femboydetector）：
-  - `vit_base_patch16_siglip_224` 二分类（`skip / collect`）+ 解冻后 4 层 + **Letterbox 224 全图预处理**（FP32 ONNX，354.5 MB，parity `5.13e-6`）；
-  - 938 张盲测 test：**PR-AUC 0.9762 / ROC-AUC 0.9784 / Precision 95.12% / Recall 93.35% / F1 0.9423**（较旧版 v1 Recall 62.2% 提升 +31.1%）；横图 P=96.0% / R=96.7%。
+- **线上模型 v2.2.0**（https://huggingface.co/laiyoi/femboydetector，已发布并通过远程校验）：
+  - `vit_base_patch16_siglip_224` 二分类（`skip / collect`）+ 解冻后 4 层与 `attn_pool` + **Letterbox 224 全图预处理**（FP32 ONNX，354.5 MB，parity `4.29e-6`）；
+  - 基于 290 张全库复核（100 个源改判）+ 同视频帧间 dHash 去重（跳过 943 帧）+ 2-fold OOF 错题挖掘 + **262 张手涂绿画笔 `attn_pool` 注意力引导** + **2× FN 惩罚**；
+  - 901 张盲测 test：**PR-AUC 0.9883 / ROC-AUC 0.9932 / `@val-P95` P 95.79% / R 98.27% / F1 0.9701**（FP=15, FN=6）；上线工作阈值 `threshold = 0.55, history_band = 0.15`（`>=0.70` 直接收藏 95.8% 精确率，`[0.40, 0.70]` 不确定带兜底后硬 FN 仅 **3 张 / Recall 99.1%**）。
 - **线上数据库 V2 迁移 & 存量去重**（`192.168.1.151`）：
   - 已备份 `state.sqlite3.bak-v2dedupe-20270101-160525`；
   - 新增 `image_events`、`export_batches` 与 `images.{dhash,decision,decision_detail,model_version,distinct_senders,distinct_groups,is_repost,exported_batch_id,exported_at}`；
@@ -23,28 +24,23 @@
 
 ## 待办事项（按优先级排序）
 
-### P0：应用 290 张全库误判复核结果 → 训练并发布 `SigLIP-B/16 v2.1`
-- **背景**：用户已全部复核完 `training/runs/siglip_v2_dual_head/mistake_reviews.json`（290/290），抓出 **118 张脏标签/模糊图**（`collect→skip` 55、`collect→suspicious` 37、`skip→suspicious` 25、`skip→collect` 1）。
-- **任务**：
-  1. 写脚本把 `mistake_reviews.json` 中的 118 条改判同步应用到 `training/dataset_clean/`（以及可选同步回生产库 `state.sqlite3`）；
-  2. 在 `training/prepare_bench_dataset.py` 增加**同视频内帧间 dHash 去重**（`dhash <= 4` 跳过），避免静止视频重复抽 4 张完全一样的帧；
-  3. 重跑预处理 + 重训 `SigLIP-B/16`（沿用 `T1` 配方：`unfreeze_last=4, lr_backbone=1.5e-5, Letterbox 224`），验证 test 精度提升并发布 `v2.1.0` 至 Hugging Face。
+### ~~P0：应用 290 张全库误判复核结果 → 训练并发布 `SigLIP-B/16 v2.1`~~（✅ 已完成）
+- **已完成**：
+  1. `training/apply_mistake_reviews.py` 已将 290 条复核中的 100 个独立源文件改判同步至 `training/dataset_clean/`（`collect→skip` 45、`collect→suspicious` 31、`skip→suspicious` 23、`skip→collect` 1；3 个跨帧冲突视频归入 `suspicious`）；可选后续将这批改判同步回生产库 `state.sqlite3`；
+  2. `training/prepare_bench_dataset.py` 已加入同视频内帧间 dHash 去重（`dhash <= 4` 跳过，本次跳过 943 张重复帧）；
+  3. `training/train_siglip_release.py` 已按 `T1` 配方重训并导出 FP32 ONNX（`val-P95` 阈值 `0.5322`，parity `2.265e-6`），盲测 901 张达 **PR-AUC 0.9800 / ROC-AUC 0.9917 / P 95.52% / R 98.27% / F1 0.9688**，已通过 `publish_hf.py` 发布 `v2.1.0` 至 Hugging Face（线上服务器需拉取新权重重启生效）。
 
-### P1：评估「方案 B：两阶段高低分辨率串联」（专治同穿搭难负样本）
-- **背景**：方案 A（单主干双头）实测因粗筛头与细分头在难负样本上梯度方向相反，盲测 F1（0.9227）低于单头 v2（0.9423）。
-- **任务**：
-  1. Stage 1：轻量高速粗筛（如 `DINOv2-S-reg4 @ 224`，18ms，保 99%+ Recall，筛掉 ~85% 杂图/截图）；
-  2. Stage 2：独立高分辨率细分（`SigLIP-B/16 @ 384px`），**只在 `collect` 与难负样本上训练**，专攻上身/身材/面部等细粒度反证特征；
-  3. 实测串联后的总 FP/FN 降幅与平均 CPU 延迟，决定是否接入插件 `core/pipeline.py`。
-
-### P2：四角平台水印检测（豁免底部手机相机水印）
-- **需求**：优先检测图片**四角**是否存在社交/搬运平台水印（小红书、抖音、微博、快手、推特等角标/ID 水印），作为疑似网图或 `skip` 强信号；
-- **关键约束**：图片**底部的手机相机水印**（小米/徕卡、OPPO/哈苏、vivo/蔡司、华为/XMAGE、iQOO 底部相机条等）属于原图自拍正常特征，**必须豁免，不能误杀**。
+### ~~P2：四角平台水印检测（豁免底部手机相机水印）~~（✅ 已完成）
+- **实现**：
+  - 新增 `core/watermark.py`（`CornerWatermarkDetector`）：将四角裁剪拼成单张 2×2 网格走单次 `rapidocr-onnxruntime` OCR（仅对进入收藏/不确定带的候选图触发，缺依赖时自动无痛降级）；
+  - **双重相机水印豁免**：全宽底部纯白/纯黑相机条几何检测 + 主流手机品牌/光学参数白名单（小米/徕卡、OPPO/哈苏、vivo/蔡司、华为/XMAGE、iQOO、一加、荣耀、`mm`/`f/`/`ISO`/日期戳等）；
+  - **分级处置**（可在配置页开关/调整）：明确平台名（小红书/抖音/微博/快手/B站/推特/IG/Lofter/贴吧/知乎等）→ 直接 `skip`（`watermark_skip`），弱信号角落 `@ID` → 转 `pending` 人工确认（`watermark_pending`）；已同步更新 `core/config.py`、`core/decision.py`、`core/pipeline.py`、`_conf_schema.json`、`views/curator/index.html`、`requirements*.txt` 及单元测试 `tests/test_watermark.py`；
+- **真实数据抽检验证**（240 张）：120 张 `collect` 中 **0 张强误杀**、成功豁免 8 张手机相机水印（仅 1 张真实贴吧图 `@hifi交易吧` 转 `pending`）；120 张 `skip` 中精准捕获 `小红书`、`X.com/...` 及 `@kigurumi吧` 等搬运角标，候选图单张 ~140–166 ms（全群聊摊薄约 ~22 ms）。
 
 ### P3：小修补与线上运维清理
-1. **`training/visual_dedupe.py` GIF 优化**：GIF 抽帧改为取中段非空白帧（避免黑屏/白屏首帧导致完全不同的 GIF 被误聚到同一组）；
-2. **`training/eval_v2_heatmaps.py` 可视化微调**：遮挡敏感性改用 logit 跌幅（避免 softmax 饱和）+ 遮挡填充色严格对齐 Letterbox fill `(124,116,104)` + 注意力图支持 95 分位截断（避免 SigLIP 寄存器 patch 压暗主体色阶）；
-3. **线上空间清理**：确认生产库去重后运行无误，择机清空 `192.168.1.151:~/astrbot/data/plugin_data/astrbot_plugin_img_curator/_dedupe_trash/`（583 个重复文件）。
+1. ~~**`training/visual_dedupe.py` GIF 优化**~~（✅ 已完成）：新增 `pick_gif_nonblank_frame()` 优先取中段非空白帧（标准差 `>= 12.0`），避免黑屏/白屏首帧误聚；
+2. ~~**`training/eval_v2_heatmaps.py` 可视化微调**~~（✅ 已完成）：遮挡敏感性已改用 logit margin 跌幅 + 遮挡填充色对齐 Letterbox fill `(124,116,104)` + 注意力图 95 分位截断，已生成 `runs/taste_siglip_v2_1/heatmaps/index.html` 与 `runs/taste_siglip_v2_2_attn/heatmaps/index.html`；
+3. **线上空间清理**（待运维择机执行）：确认生产库去重后运行无误，择机清空 `192.168.1.151:~/astrbot/data/plugin_data/astrbot_plugin_img_curator/_dedupe_trash/`（583 个重复文件）。
 
-### P4：备选进阶（按需）
-- 若 P0 + P1 完成后热力图仍显示模型过度关注无关背景，再考虑启用 `training/EVIDENCE_SUPERVISION_PLAN.md` 的 Contradict 区域证据监督。
+### ~~P4：备选进阶（注意力监督）~~（✅ 已在 v2.2.0 落地）
+- 已落地 `training/box_annotator_webui.py`（绿画笔 Focus 标注 + 一键改判）、`training/mine_oof_mistakes.py`（2-fold OOF 错题挖掘）与 `training/train_siglip_attn_guided.py`（直接监督 SigLIP `attn_pool` 14×14 空间权重 + 2× FN 惩罚），零新增推理参数，盲测 PR-AUC 提升至 **0.9883** / F1 **0.9701**。
