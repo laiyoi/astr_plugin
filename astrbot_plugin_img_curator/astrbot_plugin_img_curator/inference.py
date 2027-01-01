@@ -37,6 +37,8 @@ class TasteClassifier:
         self.config: dict[str, Any] = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.input_size = int(self.config["input_size"][0])
         self.resize_size = int(self.config.get("resize_size", 256))
+        self.preprocess_mode = str(self.config.get("preprocess_mode", "center_crop") or "center_crop").strip().lower()
+        self.letterbox_fill = tuple(int(c) for c in self.config.get("letterbox_fill", [124, 116, 104]))
         self.mean = np.asarray(self.config["mean"], dtype=np.float32)
         self.std = np.asarray(self.config["std"], dtype=np.float32)
         self.class_names = list(self.config["class_names"])
@@ -67,14 +69,23 @@ class TasteClassifier:
         width, height = image.size
         if width <= 0 or height <= 0:
             raise ValueError("empty image")
-        if width < height:
-            new_width, new_height = self.resize_size, max(1, round(height * self.resize_size / width))
+        if self.preprocess_mode == "letterbox":
+            scale = self.input_size / max(width, height)
+            new_width = max(1, int(round(width * scale)))
+            new_height = max(1, int(round(height * scale)))
+            resized = image.resize((new_width, new_height), _bicubic())
+            canvas = Image.new("RGB", (self.input_size, self.input_size), self.letterbox_fill)
+            canvas.paste(resized, ((self.input_size - new_width) // 2, (self.input_size - new_height) // 2))
+            image = canvas
         else:
-            new_width, new_height = max(1, round(width * self.resize_size / height)), self.resize_size
-        image = image.resize((new_width, new_height), _bicubic())
-        left = int(round((new_width - self.input_size) / 2.0))
-        top = int(round((new_height - self.input_size) / 2.0))
-        image = image.crop((left, top, left + self.input_size, top + self.input_size))
+            if width < height:
+                new_width, new_height = self.resize_size, max(1, round(height * self.resize_size / width))
+            else:
+                new_width, new_height = max(1, round(width * self.resize_size / height)), self.resize_size
+            image = image.resize((new_width, new_height), _bicubic())
+            left = int(round((new_width - self.input_size) / 2.0))
+            top = int(round((new_height - self.input_size) / 2.0))
+            image = image.crop((left, top, left + self.input_size, top + self.input_size))
         array = np.asarray(image, dtype=np.float32) / 255.0
         array = (array - self.mean) / self.std
         return np.transpose(array, (2, 0, 1))[None, ...].astype(np.float32)

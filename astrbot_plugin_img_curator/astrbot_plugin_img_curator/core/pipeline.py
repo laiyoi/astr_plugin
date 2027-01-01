@@ -3,25 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
 from .config import PluginConfig
+from .decision import DecisionOutcome, evaluate_decision
 from .model import ModelUnavailable, TasteOnnxModel, TasteResult
+from .phash import compute_dhash
 from .sources import ImageFetchError, ImageFetcher, sanitize_image
 from .store import Store
 from .video import FrameExtractionError, extract_frames
-
-try:
-    from ..inference import decide_save
-except ImportError:  # tests
-    from inference import decide_save  # type: ignore
 
 
 @dataclass
@@ -33,6 +31,7 @@ class Job:
     group_name: str = ""
     message_id: str = ""
     media_type: str = "image"
+    burst_id: str = ""
     enqueued_at: str = field(
         default_factory=lambda: datetime.now().astimezone().isoformat(timespec="seconds")
     )
@@ -49,6 +48,7 @@ class CuratorPipeline:
         self._queue: asyncio.Queue[Job | None] | None = None
         self._worker: asyncio.Task | None = None
         self._stopping = False
+        self._jobs_processed = 0
         self._fetcher = ImageFetcher(
             max_bytes=cfg.max_file_bytes,
             max_pixels=cfg.max_image_pixels,
@@ -100,6 +100,9 @@ class CuratorPipeline:
             try:
                 if job is not None:
                     await self._process(job)
+                    self._jobs_processed += 1
+                    if self._jobs_processed % 20 == 0:
+                        await asyncio.to_thread(self.sweep_expired_pending)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -107,6 +110,60 @@ class CuratorPipeline:
                 self.logger.exception("处理媒体时发生未预期错误")
             finally:
                 self._queue.task_done()
+
+    def _model_threshold(self) -> float:
+        clf = getattr(self.model, "_classifier", None)
+        if clf is not None and hasattr(clf, "threshold"):
+            return float(clf.threshold)
+        return 0.5
+
+    def _model_version(self) -> str:
+        clf = getattr(self.model, "_classifier", None)
+        if clf is not None and hasattr(clf, "version"):
+            return str(clf.version)
+        return str(getattr(self.model, "key", ""))
+
+    def _record_duplicate_event(
+        self,
+        existing: dict[str, Any],
+        *,
+        job: Job,
+        sha256: str,
+        dhash: int | None,
+    ) -> None:
+        image_id = str(existing.get("image_id") or "")
+        if not image_id:
+            return
+        self.store.mark_seen(
+            sha256,
+            status=str(existing.get("status") or "saved"),
+            image_id=image_id,
+            dhash=dhash,
+        )
+        repost_info = self.store.record_event(
+            image_id=image_id,
+            sha256=sha256,
+            dhash=dhash,
+            sender_id=job.sender_id,
+            sender_name=job.sender_name,
+            group_id=job.group_id,
+            group_name=job.group_name,
+            message_id=job.message_id,
+            burst_id=job.burst_id,
+            repost_min_groups=self.cfg.repost_min_groups,
+            repost_min_senders=self.cfg.repost_min_senders,
+        )
+        if repost_info["is_repost"]:
+            self.logger.info(
+                "检测到跨群跨人重复图（疑似网图）: image=%s senders=%d groups=%d",
+                image_id,
+                repost_info["distinct_senders"],
+                repost_info["distinct_groups"],
+            )
+            if self.cfg.repost_auto_downgrade:
+                row = self.store.get_image(image_id)
+                if row and row.get("status") == "saved" and not (row.get("review_label") or "").strip():
+                    self._move_row_status(row, new_status="pending", decision="repost_flagged")
 
     async def _process(self, job: Job) -> None:
         if self.paused or not self.cfg.enabled:
@@ -118,11 +175,15 @@ class CuratorPipeline:
         temp = None
         try:
             temp = await self._fetcher.fetch(job.image, self.cfg.tmp_dir)
+            dhash = await asyncio.to_thread(compute_dhash, temp.path)
             if self.cfg.dedupe:
                 existing = self.store.find_by_sha(temp.sha256)
+                if existing is None and self.cfg.dhash_dedupe and dhash is not None:
+                    existing = self.store.find_by_dhash(dhash, max_dist=self.cfg.dhash_threshold)
                 if existing is not None:
+                    self._record_duplicate_event(existing, job=job, sha256=temp.sha256, dhash=dhash)
                     if self.store.refresh_sender_metadata(
-                        temp.sha256,
+                        str(existing.get("sha256") or temp.sha256),
                         sender_id=job.sender_id,
                         sender_name=job.sender_name,
                         group_id=job.group_id,
@@ -157,6 +218,7 @@ class CuratorPipeline:
                 result=result,
                 source_path=temp.path,
                 sha256=temp.sha256,
+                dhash=dhash,
                 ext=temp.ext,
                 mime=temp.mime,
                 width=width,
@@ -252,25 +314,26 @@ class CuratorPipeline:
         width: int,
         height: int,
     ) -> None:
-        status = self._decision(job, result)
+        outcome = self._decision_outcome(job, result)
+        status = outcome.status
+        dhash = await asyncio.to_thread(compute_dhash, frame.path)
         if status == "rejected":
             self.store.mark_seen(
                 temp.sha256, status="rejected", score=result.score,
-                margin=self._margin(result), latency_ms=result.inference_ms,
+                margin=self._margin(result), latency_ms=result.inference_ms, dhash=dhash,
             )
             self.logger.info(
-                "不收藏视频 sha=%s label=%s score=%.3f",
-                temp.sha256[:12], result.label, result.score,
+                "不收藏视频 sha=%s label=%s score=%.3f decision=%s",
+                temp.sha256[:12], result.label, result.score, outcome.decision,
             )
             return
-        if status == "pending" and self.cfg.max_pending_files > 0:
-            if self.store.count_status("pending") >= self.cfg.max_pending_files:
-                self.store.mark_seen(
-                    temp.sha256, status="rejected", score=result.score,
-                    margin=self._margin(result), latency_ms=result.inference_ms,
-                )
-                self.logger.warning("待确认目录已达上限，视频未保存")
-                return
+        if status == "pending" and not self._ensure_pending_capacity():
+            self.store.mark_seen(
+                temp.sha256, status="rejected", score=result.score,
+                margin=self._margin(result), latency_ms=result.inference_ms, dhash=dhash,
+            )
+            self.logger.warning("待确认目录已达上限，视频未保存")
+            return
 
         target_dir = self.cfg.save_dir if status == "saved" else self.cfg.pending_dir
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -321,25 +384,33 @@ class CuratorPipeline:
             "message_id": job.message_id,
             "score": result.score,
             "margin": self._margin(result),
-            "top_group": result.label,
+            "top_group": outcome.top_group,
             "top_prompt": "",
             "model": self.model.key,
+            "model_version": self._model_version(),
+            "dhash": dhash,
+            "decision": outcome.decision,
+            "decision_detail": json.dumps(outcome.detail, ensure_ascii=False),
             "latency_ms": result.inference_ms,
             "review_label": "",
             "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
-        if not self.store.record_image(record):
+        if not self.store.record_image(record, burst_id=job.burst_id):
             target.unlink(missing_ok=True)
             if poster:
                 poster.unlink(missing_ok=True)
             self.store.incr_meta("duplicates")
             return
+        if status == "saved" and self.cfg.reeval_on_save:
+            await asyncio.to_thread(self.reevaluate_sender_pending, job.sender_id)
         await asyncio.to_thread(self.store.export_csv)
         if status == "saved" and self.on_saved is not None:
             try:
                 await self.on_saved(job, target, record)
             except Exception:
-                self.logger.exception("转发收藏视频失败: %s", image_id)
+                # The video is already stored and recorded; forwarding is a
+                # best-effort side effect and must not fail the collection.
+                self.logger.exception("收藏视频已保存，但自动转发失败: %s", image_id)
         self.logger.info(
             "已%s视频 %s | label=%s | score=%.3f | %.0f ms",
             "收藏" if status == "saved" else "转入缓存",
@@ -360,27 +431,129 @@ class CuratorPipeline:
             self.logger.exception("模型推理失败，%s未保存", label)
             return None
 
-    def _decision(self, job: Job, result: TasteResult) -> str:
-        if result.label == "collect":
-            return "saved"
-        if result.label == "skip":
-            return "rejected"
-        if result.label != "suspicious":
-            return "rejected"
-        count = self.store.count_saved_by_sender(job.sender_id)
-        action = decide_save(
-            "suspicious",
-            count,
-            {
-                "save_at_saved_count": self.cfg.suspicious_save_at,
-                "cache_below_saved_count": self.cfg.suspicious_cache_below,
-            },
+    def _decision_outcome(self, job: Job, result: TasteResult) -> DecisionOutcome:
+        return evaluate_decision(
+            result=result,
+            threshold=self._model_threshold(),
+            sender_id=job.sender_id,
+            sender_saved_count=self.store.count_saved_by_sender(job.sender_id),
+            cold_start_used=self.store.count_cold_start_by_sender(job.sender_id),
+            burst_scores=self.store.recent_burst_scores(
+                sender_id=job.sender_id,
+                group_id=job.group_id,
+                window_sec=self.cfg.burst_window_sec,
+                burst_id=job.burst_id,
+            ),
+            cfg=self.cfg,
         )
-        if action == "save":
-            return "saved"
-        if action == "cache":
-            return "pending" if self.cfg.save_pending else "rejected"
-        return "rejected"
+
+    def _decision(self, job: Job, result: TasteResult) -> str:
+        return self._decision_outcome(job, result).status
+
+    def _move_row_status(self, row: dict[str, Any], *, new_status: str, decision: str) -> bool:
+        """Move stored media/poster file and transition a pending row atomically."""
+        src = Path(str(row.get("stored_path") or ""))
+        poster_src = Path(str(row.get("poster_path") or "")) if row.get("poster_path") else None
+        if new_status == "saved":
+            dest_dir = self.cfg.save_dir
+        elif new_status == "pending":
+            dest_dir = self.cfg.pending_dir
+        else:
+            dest_dir = self.cfg.skip_dir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        new_path: str | None = None
+        new_name: str | None = None
+        new_poster: str | None = None
+        if src.is_file():
+            dst = dest_dir / src.name
+            if dst != src:
+                try:
+                    shutil.move(str(src), str(dst))
+                except OSError:
+                    return False
+            new_path = str(dst)
+            new_name = dst.name
+        if poster_src and poster_src.is_file():
+            pdst = dest_dir / poster_src.name
+            if pdst != poster_src:
+                try:
+                    shutil.move(str(poster_src), str(pdst))
+                except OSError:
+                    pass
+            new_poster = str(pdst)
+        if row.get("status") == "pending":
+            return self.store.transition_pending(
+                row["id"],
+                new_status=new_status,
+                decision=decision,
+                file_name=new_name,
+                stored_path=new_path,
+                poster_path=new_poster,
+            )
+        # Non-pending downgrade (e.g. saved -> pending on repost flag)
+        with self.store._lock:
+            self.store._conn.execute(
+                "UPDATE images SET status=?, decision=?, file_name=COALESCE(?,file_name), "
+                "stored_path=COALESCE(?,stored_path), poster_path=COALESCE(?,poster_path) WHERE id=?",
+                (new_status, decision, new_name, new_path, new_poster, row["id"]),
+            )
+            self.store._conn.execute("UPDATE seen SET status=? WHERE image_id=?", (new_status, row["id"]))
+        return True
+
+    def _ensure_pending_capacity(self) -> bool:
+        if self.cfg.max_pending_files <= 0:
+            return True
+        if self.store.count_status("pending") < self.cfg.max_pending_files:
+            return True
+        if self.cfg.pending_evict == "reject_new":
+            return False
+        cand = self.store.evict_pending_candidate(self.cfg.pending_evict)
+        if cand is None:
+            return False
+        return self._move_row_status(cand, new_status="rejected", decision="evicted")
+
+    def reevaluate_sender_pending(self, sender_id: str) -> int:
+        """Re-evaluate all pending items for a sender when their saved count changes."""
+        pending = self.store.pending_by_sender(sender_id)
+        if not pending:
+            return 0
+        count = self.store.count_saved_by_sender(sender_id)
+        if count < self.cfg.suspicious_cache_below:
+            return 0
+        changed = 0
+        target_status = "saved" if count >= self.cfg.suspicious_save_at else "rejected"
+        target_decision = "history_save" if target_status == "saved" else "history_skip"
+        for row in pending:
+            if self._move_row_status(row, new_status=target_status, decision=target_decision):
+                changed += 1
+        if changed:
+            self.logger.info(
+                "触发待观察重评 sender=%s saved=%d -> %d 项转为 %s",
+                sender_id, count, changed, target_status,
+            )
+        return changed
+
+    def sweep_expired_pending(self) -> int:
+        """TTL fallback for long-lived pending items."""
+        if self.cfg.pending_ttl_hours <= 0:
+            return 0
+        cutoff = (datetime.now().astimezone() - timedelta(hours=self.cfg.pending_ttl_hours)).isoformat(timespec="seconds")
+        expired = self.store.pending_older_than(cutoff, limit=50)
+        if not expired:
+            return 0
+        threshold = self._model_threshold()
+        changed = 0
+        for row in expired:
+            score = float(row.get("score") or 0.0)
+            if score >= threshold:
+                ok = self._move_row_status(row, new_status="saved", decision="ttl_save")
+            else:
+                ok = self._move_row_status(row, new_status="rejected", decision="ttl_skip")
+            if ok:
+                changed += 1
+        if changed:
+            self.logger.info("待观察 TTL 兜底处理完成: %d 项", changed)
+        return changed
 
     async def _finalize(
         self,
@@ -389,6 +562,7 @@ class CuratorPipeline:
         result: TasteResult,
         source_path: Path,
         sha256: str,
+        dhash: int | None = None,
         ext: str,
         mime: str,
         width: int,
@@ -397,7 +571,8 @@ class CuratorPipeline:
         source_type: str,
         frame_time: float | None,
     ) -> None:
-        status = self._decision(job, result)
+        outcome = self._decision_outcome(job, result)
+        status = outcome.status
         if status == "rejected":
             self.store.mark_seen(
                 sha256,
@@ -405,30 +580,29 @@ class CuratorPipeline:
                 score=result.score,
                 margin=self._margin(result),
                 latency_ms=result.inference_ms,
+                dhash=dhash,
             )
             self.logger.info(
-                "不收藏 %s sha=%s label=%s score=%.3f",
+                "不收藏 %s sha=%s label=%s score=%.3f decision=%s",
                 source_type,
                 sha256[:12],
                 result.label,
                 result.score,
+                outcome.decision,
             )
             return
 
-        if status == "pending":
-            if (
-                self.cfg.max_pending_files > 0
-                and self.store.count_status("pending") >= self.cfg.max_pending_files
-            ):
-                self.store.mark_seen(
-                    sha256,
-                    status="rejected",
-                    score=result.score,
-                    margin=self._margin(result),
-                    latency_ms=result.inference_ms,
-                )
-                self.logger.warning("待确认目录已达上限，媒体未保存")
-                return
+        if status == "pending" and not self._ensure_pending_capacity():
+            self.store.mark_seen(
+                sha256,
+                status="rejected",
+                score=result.score,
+                margin=self._margin(result),
+                latency_ms=result.inference_ms,
+                dhash=dhash,
+            )
+            self.logger.warning("待确认目录已达上限，媒体未保存")
+            return
 
         target_dir = self.cfg.save_dir if status == "saved" else self.cfg.pending_dir
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -471,23 +645,31 @@ class CuratorPipeline:
             "message_id": job.message_id,
             "score": result.score,
             "margin": self._margin(result),
-            "top_group": result.label,
+            "top_group": outcome.top_group,
             "top_prompt": "",
             "model": self.model.key,
+            "model_version": self._model_version(),
+            "dhash": dhash,
+            "decision": outcome.decision,
+            "decision_detail": json.dumps(outcome.detail, ensure_ascii=False),
             "latency_ms": result.inference_ms,
             "review_label": "",
             "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
-        if not self.store.record_image(record):
+        if not self.store.record_image(record, burst_id=job.burst_id):
             target.unlink(missing_ok=True)
             self.store.incr_meta("duplicates")
             return
+        if status == "saved" and self.cfg.reeval_on_save:
+            await asyncio.to_thread(self.reevaluate_sender_pending, job.sender_id)
         await asyncio.to_thread(self.store.export_csv)
         if status == "saved" and self.on_saved is not None:
             try:
                 await self.on_saved(job, target, record)
             except Exception:
-                self.logger.exception("转发收藏图片失败: %s", image_id)
+                # The image is already stored and recorded; forwarding is a
+                # best-effort side effect and must not fail the collection.
+                self.logger.exception("收藏图片已保存，但自动转发失败: %s", image_id)
         self.logger.info(
             "已%s %s | %s | label=%s | score=%.3f | %.0f ms",
             "收藏" if status == "saved" else "转入缓存",
