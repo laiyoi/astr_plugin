@@ -14,6 +14,10 @@ AstrBot/
 !/astrbot_plugin_img_curator/training/dataset_raw/**/
 !/astrbot_plugin_img_curator/training/dataset_raw/**/.gitkeep
 /astrbot_plugin_img_curator/training/dataset/
+/astrbot_plugin_img_curator/training/dataset_prod_raw/
+/astrbot_plugin_img_curator/training/dedupe_work/
+/astrbot_plugin_img_curator/training/dataset_clean/
+/astrbot_plugin_img_curator/training/dataset_bench/
 
 # Local debug artifacts under the project folder
 /astrbot_plugin_img_curator/data/
