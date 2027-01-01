@@ -38,7 +38,7 @@ from pathlib import Path
 
 TRAINING = Path(__file__).resolve().parent
 PLUGIN_ROOT = TRAINING.parent
-RUN = TRAINING / "runs" / "taste_dinov2_v1"
+RUN = TRAINING / "runs" / "taste_siglip_v2"
 CKPT = RUN / "ckpt" / "best.pt"
 DEPLOY = RUN / "deploy"
 ONNX = DEPLOY / "taste_classifier.onnx"
@@ -54,94 +54,67 @@ license: other
 library_name: pytorch
 tags:
   - image-classification
-  - dinov2
+  - siglip
   - onnx
   - astrbot
 ---
 
-# femboydetector (AstrBot Img Curator Taste DINOv2 v1)
+# femboydetector (AstrBot Img Curator Taste SigLIP v2)
 
 The repo name is a joke; the model does not detect femboys, gender or identity.
-It is a three-class "taste" classifier used by the AstrBot image-curator plugin to
+It is a binary "taste" classifier used by the AstrBot image-curator plugin to
 decide whether a picture/video frame is worth collecting. It must not be used to
 infer anything about real people.
 
 ```text
-0 skip          do not collect
-1 suspicious    resolved by the publisher's saved-image count, not by the model
-2 collect       collect
+0 skip       do not collect
+1 collect    collect
 ```
 
-Architecture: DINOv2 ViT-S/14 (`vit_small_patch14_dinov2.lvd142m`) with a frozen
-backbone and a linear probe head (LayerNorm + Dropout 0.2 + Linear(384, 3)).
-Training used 224x224 inputs, batch 32, AdamW (head lr 1e-3), 20+ epochs on a
-private dataset of collect / suspicious / skip favourites.
+Architecture: SigLIP ViT-B/16 (`vit_base_patch16_siglip_224`) with the last 4
+transformer blocks unfrozen + LayerNorm + Dropout(0.2) + Linear(768, 2).
+Trained on a visually deduplicated dataset (5,415 unique items) using full-frame
+Letterbox preprocessing so aspect ratio, full-body composition, and social-media
+screenshot UI/text borders are preserved.
 
-- Input: `[1, 3, 224, 224]` float32, ImageNet normalization
-- Output: `logits [1, 3]`
-- `class_names = ["skip", "suspicious", "collect"]`, `positive_class_index = 2`
-- `collect` threshold: from `model_config.json` (calibrated on validation for 0.95 precision)
+- Input: `[1, 3, 224, 224]` float32, mean `[0.5, 0.5, 0.5]`, std `[0.5, 0.5, 0.5]`
+- Output: `logits [1, 2]`
+- `class_names = ["skip", "collect"]`, `positive_class_index = 1`
+- `collect` threshold: from `model_config.json` (calibrated on validation)
+- Test metrics (938 blind test images, end-to-end ONNX): PR-AUC `0.9762`,
+  ROC-AUC `0.9784`, Precision `95.12%`, Recall `93.35%`, F1 `0.9423`
 
 ## Preprocessing (must match `inference.py`)
 
 ```text
-RGB
--> resize shortest edge to 256, bicubic
--> center crop 224x224
+RGB (EXIF transposed)
+-> letterbox aspect-preserving resize to 224x224, bicubic, pad fill [124, 116, 104]
 -> /255
--> ImageNet mean [0.485, 0.456, 0.406]
--> std [0.229, 0.224, 0.225]
+-> normalize mean [0.5, 0.5, 0.5], std [0.5, 0.5, 0.5]
 -> NCHW float32
 ```
 
-## The `suspicious` class
+## Context-aware uncertain band
 
-The model only outputs probabilities. Turning `suspicious` into a save/no-save
-decision is a product policy applied outside the model, based on how many images
-the publisher already has saved:
-
-```text
-publisher_saved_count < 3   -> cache (pending)
-3 <= count < 5              -> skip
-count >= 5                  -> save
-```
-
-Policy keys: `suspicious_policy.save_at_saved_count` (5) and
-`suspicious_policy.cache_below_saved_count` (3) in `model_config.json`.
-
-Metrics for the shipped checkpoint are in `evaluation_test.json` (collect
-precision/recall/F1 at the calibrated threshold, plus per-class numbers).
+Uncertain predictions (`threshold - band < P(collect) < threshold + band`) are
+resolved outside the visual model by publisher original-saved history, cold-start
+seed, burst boost, and cross-group repost detection.
 
 ## Files
 
-- `best.pt` - PyTorch checkpoint (state dict, class names, training config, metrics)
-- `taste_classifier.onnx` - fixed-shape ONNX (opset 17) for CPU inference
-- `model_config.json` - preprocessing, class order, threshold, suspicious policy
-- `inference.py` - onnxruntime CPU inference (`TasteClassifier`) and `decide_save()`
-- `threshold*.json`, `evaluation_test.*` - calibration sweeps and test-split metrics
-- `onnx_parity.json` - PyTorch vs ONNX parity check
-
-## Usage
-
-```python
-from inference import TasteClassifier, decide_save
-
-clf = TasteClassifier("taste_classifier.onnx", "model_config.json")
-result = clf.predict(pil_image)          # label, collect_score, class_scores, logits
-decision = decide_save(
-    result["label"],
-    publisher_saved_count,
-    clf.config.get("suspicious_policy"),
-)                                        # "save" | "cache" | "skip"
-```
+- `best.pt` - PyTorch checkpoint (state dict, class names, training config)
+- `taste_classifier.onnx` - FP32 fixed-shape ONNX (opset 17) for CPU inference
+- `model_config.json` - preprocessing (`preprocess_mode: "letterbox"`), class order, threshold, policy
+- `inference.py` - onnxruntime CPU inference (`TasteClassifier`)
+- `evaluation_test.json` - blind test-split metrics
+- `onnx_parity.json` - PyTorch vs ONNX parity check (`allclose: true`)
 
 Runtime dependencies: `onnxruntime`, `numpy`, `Pillow` only - no torch needed.
 
 ## Privacy
 
 Released without any training images, dataset files, QQ numbers, group IDs or
-nicknames. Paths inside the metrics files are rewritten to dataset-relative form
-before publishing.
+nicknames.
 """
 
 
