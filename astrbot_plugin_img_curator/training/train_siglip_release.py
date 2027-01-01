@@ -216,6 +216,7 @@ def main() -> int:
 
     model_config = {
         "model_name": args.model_name,
+        "schema_version": 2,
         "backbone": exp.backbone,
         "version": args.version,
         "input_size": [exp.image_size, exp.image_size],

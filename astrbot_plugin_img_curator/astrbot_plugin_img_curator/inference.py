@@ -16,6 +16,10 @@ import onnxruntime as ort
 from PIL import Image, ImageOps
 
 
+SUPPORTED_SCHEMA_VERSION = 2
+SUPPORTED_PREPROCESS_MODES = {"center_crop", "letterbox"}
+
+
 def _bicubic() -> int:
     return getattr(Image, "Resampling", Image).BICUBIC
 
@@ -35,9 +39,18 @@ class TasteClassifier:
         if not self.config_path.is_file():
             raise FileNotFoundError(f"model_config.json not found: {self.config_path}")
         self.config: dict[str, Any] = json.loads(self.config_path.read_text(encoding="utf-8"))
+        schema_version = int(self.config.get("schema_version", 2))
+        if schema_version > SUPPORTED_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported model schema_version={schema_version} "
+                f"(max supported {SUPPORTED_SCHEMA_VERSION}); please upgrade the plugin"
+            )
+        self.schema_version = schema_version
         self.input_size = int(self.config["input_size"][0])
         self.resize_size = int(self.config.get("resize_size", 256))
         self.preprocess_mode = str(self.config.get("preprocess_mode", "center_crop") or "center_crop").strip().lower()
+        if self.preprocess_mode not in SUPPORTED_PREPROCESS_MODES:
+            raise ValueError(f"Unsupported preprocess_mode={self.preprocess_mode!r}")
         self.letterbox_fill = tuple(int(c) for c in self.config.get("letterbox_fill", [124, 116, 104]))
         self.mean = np.asarray(self.config["mean"], dtype=np.float32)
         self.std = np.asarray(self.config["std"], dtype=np.float32)

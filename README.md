@@ -13,7 +13,9 @@ install.sh                    # 只复制插件源码到 ~/astrbot/data/plugins
 pyproject.toml                # 本地开发环境（uv），不含 torch
 ```
 
-插件运行时只依赖：`onnxruntime`、`numpy`、`Pillow`、`aiohttp`、`huggingface_hub`（不需要 PyTorch/CUDA）。
+插件运行时依赖：
+- **Python 依赖**：`onnxruntime`、`numpy`、`Pillow`、`aiohttp`、`huggingface_hub`（不需要 PyTorch/CUDA）；可选安装 `rapidocr-onnxruntime` 启用四角平台水印检测（缺省自动无痛降级）；
+- **系统依赖**：`ffmpeg`（用于短视频抽帧与海报缩略图生成；容器或宿主机需在 `PATH` 中可用）。
 
 ## 插件安装与更新
 
@@ -26,7 +28,7 @@ pyproject.toml                # 本地开发环境（uv），不含 torch
 ## 模型与发布
 
 - 公开模型仓库：https://huggingface.co/laiyoi/femboydetector
-- 当前线上版本：**v2.0.0**（`vit_base_patch16_siglip_224` 二分类 `skip / collect` + Letterbox 224 全图预处理，FP32 ONNX）
+- 当前线上版本：**v2.2.0**（`vit_base_patch16_siglip_224` 二分类 `skip / collect` + Letterbox 224 全图预处理 + 绿画笔注意力引导 + 2× FN 惩罚，FP32 ONNX）
 - 实验记录与选型依据见 [`astrbot_plugin_img_curator/training/MODEL_V2_BENCHMARK_AND_PLAN.md`](astrbot_plugin_img_curator/training/MODEL_V2_BENCHMARK_AND_PLAN.md)
 - 发布/更新模型：
 

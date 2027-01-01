@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import shutil
 import time
@@ -15,6 +16,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 from .config import PluginConfig
 
@@ -135,12 +138,20 @@ class TasteOnnxModel:
                     )
                 staged_model = staging / self.cfg.hf_model_filename
                 staged_config = staging / self.cfg.hf_config_filename
-                classifier = await asyncio.to_thread(
-                    TasteClassifier,
-                    staged_model,
-                    staged_config,
-                    providers=["CPUExecutionProvider"],
-                )
+
+                def _load_and_smoke_test() -> TasteClassifier:
+                    clf = TasteClassifier(
+                        staged_model,
+                        staged_config,
+                        providers=["CPUExecutionProvider"],
+                    )
+                    smoke = clf.predict(Image.new("RGB", (64, 64), (128, 128, 128)))
+                    score = float(smoke.get("score", float("nan")))
+                    if not math.isfinite(score):
+                        raise ValueError(f"Staged model produced non-finite score: {score}")
+                    return clf
+
+                classifier = await asyncio.to_thread(_load_and_smoke_test)
                 for filename in (self.cfg.hf_model_filename, self.cfg.hf_config_filename):
                     os.replace(staging / filename, self.cfg.model_dir / filename)
                 self.classifier = classifier

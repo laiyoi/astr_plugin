@@ -114,13 +114,13 @@ class CuratorPipeline:
                 self._queue.task_done()
 
     def _model_threshold(self) -> float:
-        clf = getattr(self.model, "_classifier", None)
+        clf = getattr(self.model, "classifier", None) or getattr(self.model, "_classifier", None)
         if clf is not None and hasattr(clf, "threshold"):
             return float(clf.threshold)
         return 0.5
 
     def _model_version(self) -> str:
-        clf = getattr(self.model, "_classifier", None)
+        clf = getattr(self.model, "classifier", None) or getattr(self.model, "_classifier", None)
         if clf is not None and hasattr(clf, "version"):
             return str(clf.version)
         return str(getattr(self.model, "key", ""))
@@ -515,23 +515,21 @@ class CuratorPipeline:
         return self._move_row_status(cand, new_status="rejected", decision="evicted")
 
     def reevaluate_sender_pending(self, sender_id: str) -> int:
-        """Re-evaluate all pending items for a sender when their saved count changes."""
+        """Promote pending items to saved once a sender reaches suspicious_save_at."""
         pending = self.store.pending_by_sender(sender_id)
         if not pending:
             return 0
         count = self.store.count_saved_by_sender(sender_id)
-        if count < self.cfg.suspicious_cache_below:
+        if count < self.cfg.suspicious_save_at:
             return 0
         changed = 0
-        target_status = "saved" if count >= self.cfg.suspicious_save_at else "rejected"
-        target_decision = "history_save" if target_status == "saved" else "history_skip"
         for row in pending:
-            if self._move_row_status(row, new_status=target_status, decision=target_decision):
+            if self._move_row_status(row, new_status="saved", decision="history_save"):
                 changed += 1
         if changed:
             self.logger.info(
-                "触发待观察重评 sender=%s saved=%d -> %d 项转为 %s",
-                sender_id, count, changed, target_status,
+                "触发待观察重评 sender=%s saved=%d -> %d 项转为 saved",
+                sender_id, count, changed,
             )
         return changed
 

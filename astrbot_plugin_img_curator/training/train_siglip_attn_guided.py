@@ -389,6 +389,7 @@ def main() -> int:
     sel_t = float(thresholds["p95"])
     model_config = {
         "model_name": "siglip_b16_v2_2_attn",
+        "schema_version": 2,
         "backbone": ecfg["backbone"],
         "version": args.version,
         "input_size": [int(ecfg["image_size"]), int(ecfg["image_size"])],

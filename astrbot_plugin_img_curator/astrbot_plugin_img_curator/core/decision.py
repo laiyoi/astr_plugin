@@ -89,10 +89,10 @@ def evaluate_decision(
 
     if sender_saved_count >= cfg.suspicious_save_at:
         return DecisionOutcome("saved", "suspicious", "history_save", detail)
-    if sender_saved_count >= cfg.suspicious_cache_below:
-        return DecisionOutcome("rejected", "suspicious", "history_skip", detail)
 
-    # n_saved < cache_below: check cold-start seed first
+    # Monotonic policy (< suspicious_save_at):
+    # - Newcomers (0 saves) get cold-start seed when score >= threshold
+    # - Contributors with 1..(save_at-1) saves go to pending (no "3-4 skip" death valley)
     if (
         sender_saved_count == 0
         and eff_p >= threshold
