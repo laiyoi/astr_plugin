@@ -66,6 +66,12 @@ a{color:var(--accent);text-decoration:none}
 .pill.suspicious{color:var(--amber);background:color-mix(in srgb,var(--amber) 12%,transparent);border-color:color-mix(in srgb,var(--amber) 30%,transparent)}
 .pill.skip{color:var(--red);background:color-mix(in srgb,var(--red) 11%,transparent);border-color:color-mix(in srgb,var(--red) 30%,transparent)}
 .pill.unlabeled{color:var(--violet);background:color-mix(in srgb,var(--violet) 12%,transparent);border-color:color-mix(in srgb,var(--violet) 30%,transparent)}
+.pill.model{border-style:dashed;opacity:.85}
+.pill.repost{color:var(--amber);background:color-mix(in srgb,var(--amber) 16%,transparent);border-color:color-mix(in srgb,var(--amber) 45%,transparent)}
+.pill.tag{color:var(--muted);background:var(--panel2);border-color:var(--line);font-weight:500}
+.badges{display:flex;gap:4px;flex-wrap:wrap;margin-top:5px}
+.quick-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:-6px 0 12px}
+.quick-bar .btn.active{background:color-mix(in srgb,var(--accent) 18%,transparent);border-color:var(--accent);color:var(--accent)}
 .score{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}.score b{color:var(--text);font-weight:600}
 .uname{font-size:12px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:6px}
 .umeta{font-size:11px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -137,9 +143,20 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--panel2)}
           <div class="seg" id="labelSeg">
             <button data-label="" class="active">全部</button><button data-label="collect">collect</button><button data-label="suspicious">suspicious</button><button data-label="skip">skip</button><button data-label="unlabeled">unlabeled</button>
           </div>
-          <select id="sort"><option value="created_desc">最新优先</option><option value="created_asc">最早优先</option><option value="score_desc">置信度从高到低</option><option value="score_asc">置信度从低到高</option><option value="sender_asc">按用户</option></select>
+          <select id="sort"><option value="created_desc">最新优先</option><option value="created_asc">最早优先</option><option value="uncertain">最不确定优先 (0.5)</option><option value="score_desc">置信度从高到低</option><option value="score_asc">置信度从低到高</option><option value="sender_asc">按用户</option></select>
           <button class="btn ghost" id="toggleFilters">更多筛选</button>
           <button class="btn ghost" id="clearFilters">清除</button><button class="btn danger" id="deleteSkip">删除全部 skip</button>
+        </div>
+        <div class="quick-bar" id="quickBar">
+          <span class="secondary">快捷队列：</span>
+          <button class="btn sm active" data-quick="all">全部</button>
+          <button class="btn sm" data-quick="unreviewed">待人工确认</button>
+          <button class="btn sm" data-quick="reviewed">已人工确认</button>
+          <button class="btn sm" data-quick="disagree">错题（模型≠人工）</button>
+          <button class="btn sm" data-quick="repost">疑似网图</button>
+          <button class="btn sm" data-quick="unexported">未打包进训练集</button>
+          <span class="spacer"></span>
+          <button class="btn sm primary" id="downloadSenderBtn" style="display:none">下载该发送者图片 ZIP</button>
         </div>
         <div id="advanced" style="display:none;margin-bottom:14px">
           <div class="card-panel" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
@@ -186,18 +203,28 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--panel2)}
       <section id="page-export" style="display:none">
         <div class="export-grid">
           <div class="card-panel">
-            <h2 style="font-size:16px;margin:0 0 6px">选择导出范围</h2>
-            <p class="secondary" style="margin:0 0 14px">ZIP 内按人工确认的标注分目录；未标注图片不会进入数据集。</p>
+            <h2 style="font-size:16px;margin:0 0 6px">打包训练集 ZIP（持续迭代模型）</h2>
+            <p class="secondary" style="margin:0 0 14px">ZIP 内按 <code>label/</code> 分目录，并附带 <code>manifest.jsonl</code>（标记模型原判与错题难例）和 <code>metadata.csv</code>。</p>
             <div id="exportLabels" class="checkrow"></div>
             <div class="field"><label>时间范围（可选）</label><div class="row"><input type="date" class="input" id="exportSince"><input type="date" class="input" id="exportUntil"></div></div>
-            <div class="field"><label>选项</label><div class="checkrow"><label class="checkline"><input type="checkbox" id="exportDedupe" checked>按 SHA-256 去重</label><label class="checkline"><input type="checkbox" id="exportMissing" checked>排除缺失/无效文件</label></div></div>
+            <div class="field"><label>训练集质量与增量选项</label><div class="checkrow">
+              <label class="checkline"><input type="checkbox" id="exportOnlyReviewed" checked>仅人工确认真值（防模型预测污染）</label>
+              <label class="checkline"><input type="checkbox" id="exportUnexported" checked>仅增量导出（上次打包后新增）</label>
+              <label class="checkline"><input type="checkbox" id="exportExcludeRepost" checked>排除疑似网图</label>
+              <label class="checkline"><input type="checkbox" id="exportMarkBatch" checked>导出后记为已打包批次</label>
+            </div></div>
+            <div class="field"><label>文件选项</label><div class="checkrow"><label class="checkline"><input type="checkbox" id="exportDedupe" checked>按 SHA-256 去重</label><label class="checkline"><input type="checkbox" id="exportMissing" checked>排除缺失/无效文件</label></div></div>
             <div style="display:flex;gap:8px;margin-top:18px;flex-wrap:wrap"><button class="btn primary" id="exportBtn">导出数据集 ZIP</button><button class="btn" id="refreshExport">刷新统计</button></div>
+            <div style="margin-top:20px;border-top:1px solid var(--line);padding-top:14px">
+              <h3 style="font-size:14px;margin:0 0 8px">历史打包批次</h3>
+              <div id="exportBatches" class="secondary">暂无打包记录</div>
+            </div>
           </div>
           <aside class="summary">
             <div class="secondary">可导出的有效图片</div><div class="big" id="exportTotal">—</div>
             <div class="secondary" id="exportSize" style="margin-bottom:12px">正在统计…</div>
             <div id="exportLines"></div>
-            <div class="hint" style="margin:14px 0 0" id="exportHint">统计基于数据库当前的人工标注；模型预测与人工标注不会混用。</div>
+            <div class="hint" style="margin:14px 0 0" id="exportHint">默认仅打包人工确认过的 collect/skip 真值，且自动记录批次方便增量训练。</div>
           </aside>
         </div>
       </section>
@@ -214,7 +241,8 @@ const V=window.AstrBotPluginView||window.AstrBotPluginPage;
 const $=id=>document.getElementById(id);
 const LABELS={collect:'collect',suspicious:'suspicious',skip:'skip',unlabeled:'unlabeled'};
 const LABEL_CN={collect:'收藏',suspicious:'可疑',skip:'跳过',unlabeled:'未标注'};
-const S={route:'images',items:[],total:0,limit:24,offset:0,selected:new Set(),pending:new Set(),filters:{q:'',label:'',status:'',since:'',until:'',min_score:'',max_score:'',sort:'created_desc'},seq:0,reviewIdx:0,rankingBoard:'count',rankOffset:0,rankRows:[],legacyUnknown:0,exportLabels:new Set(['collect','suspicious','skip']),busy:false,batchBusy:false};
+const S={route:'images',items:[],total:0,limit:24,offset:0,selected:new Set(),pending:new Set(),filters:{user:'',q:'',label:'',status:'',since:'',until:'',min_score:'',max_score:'',reviewed:'',repost:'',exported:'',sort:'created_desc'},quick:'all',seq:0,reviewIdx:0,rankingBoard:'count',rankOffset:0,rankRows:[],legacyUnknown:0,exportLabels:new Set(['collect','skip']),busy:false,batchBusy:false};
+const DEC_CN={model_collect:'模型收藏',model_skip:'模型跳过',history_save:'历史放行',history_pending:'待观察',history_skip:'历史拒绝',cold_start:'冷启动',burst_boost:'同批提拉',ttl_save:'TTL放行',ttl_skip:'TTL淘汰',evicted:'容量淘汰',no_sender:'无发送者',repost_flagged:'疑似网图降级',human_collect:'人工确认',human_skip:'人工跳过'};
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtDate(v){if(!v)return '—';const d=new Date(v);if(Number.isNaN(d.getTime()))return esc(v);return d.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}
 function fmtBytes(n){if(n==null)return '—';if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';if(n<1073741824)return (n/1048576).toFixed(1)+' MB';return (n/1073741824).toFixed(2)+' GB'}
@@ -226,23 +254,49 @@ function confirmDialog(title,body){return new Promise(resolve=>{modal(title,body
 $('modal').addEventListener('click',e=>{if(e.target===$('modal'))closeModal()});
 async function apiGet(path,params){const r=await V.apiGet(path,params);return r}
 async function apiPost(path,body){return await V.apiPost(path,body)}
-function buildImageParams(){const p={limit:S.limit,offset:S.offset,sort:S.filters.sort};for(const k of ['q','label','status','since','until']){if(S.filters[k])p[k]=S.filters[k]}for(const k of ['min_score','max_score']){if(S.filters[k]!=='')p[k]=S.filters[k]}return p}
-function matchesFilter(item){const f=S.filters;if(f.label&&item.label!==f.label)return false;if(f.status&&item.status!==f.status)return false;if(f.q){const q=f.q.toLowerCase();if(![item.sender_name,item.sender_id,item.group_name].some(v=>String(v||'').toLowerCase().includes(q)))return false}if(f.min_score!==''&&(item.score==null||Number(item.score)<Number(f.min_score)))return false;if(f.max_score!==''&&(item.score==null||Number(item.score)>Number(f.max_score)))return false;return true}
-function syncUrl(){const p=new URLSearchParams();for(const k of ['q','label','status','since','until','min_score','max_score','sort']){if(S.filters[k])p.set(k,S.filters[k])}if(S.offset)p.set('offset',S.offset);history.replaceState(null,'',`#images${p.toString()?'?'+p:''}`)}
-function parseRoute(){const h=location.hash.replace(/^#/,'')||'images';const [route,qs]=h.split('?');const p=new URLSearchParams(qs||'');if(route==='images'){if(p.get('user'))S.filters.q=p.get('user');else if(p.get('q'))S.filters.q=p.get('q');S.filters.label=p.get('label')||'';S.filters.status=p.get('status')||'';S.filters.since=p.get('since')||'';S.filters.until=p.get('until')||'';S.filters.min_score=p.get('min_score')||'';S.filters.max_score=p.get('max_score')||'';S.filters.sort=p.get('sort')||'created_desc';S.offset=Number(p.get('offset')||0)}return ['images','ranking','aliases','export'].includes(route)?route:'images'}
+function buildImageParams(){const p={limit:S.limit,offset:S.offset,sort:S.filters.sort};for(const k of ['user','q','label','status','since','until','reviewed','repost','exported']){if(S.filters[k])p[k]=S.filters[k]}for(const k of ['min_score','max_score']){if(S.filters[k]!=='')p[k]=S.filters[k]}return p}
+function matchesFilter(item){const f=S.filters;if(f.label&&item.label!==f.label)return false;if(f.status&&item.status!==f.status)return false;if(f.reviewed==='no'&&item.review_label)return false;if(f.reviewed==='yes'&&!item.review_label)return false;if(f.q){const q=f.q.toLowerCase();if(![item.sender_name,item.sender_id,item.group_name].some(v=>String(v||'').toLowerCase().includes(q)))return false}if(f.min_score!==''&&(item.score==null||Number(item.score)<Number(f.min_score)))return false;if(f.max_score!==''&&(item.score==null||Number(item.score)>Number(f.max_score)))return false;return true}
+function syncUrl(){const p=new URLSearchParams();for(const k of ['user','q','label','status','since','until','min_score','max_score','reviewed','repost','exported','sort']){if(S.filters[k])p.set(k,S.filters[k])}if(S.offset)p.set('offset',S.offset);history.replaceState(null,'',`#images${p.toString()?'?'+p:''}`)}
+function parseRoute(){const h=location.hash.replace(/^#/,'')||'images';const [route,qs]=h.split('?');const p=new URLSearchParams(qs||'');if(route==='images'){S.filters.user=p.get('user')||'';S.filters.q=p.get('q')||'';S.filters.label=p.get('label')||'';S.filters.status=p.get('status')||'';S.filters.since=p.get('since')||'';S.filters.until=p.get('until')||'';S.filters.min_score=p.get('min_score')||'';S.filters.max_score=p.get('max_score')||'';S.filters.reviewed=p.get('reviewed')||'';S.filters.repost=p.get('repost')||'';S.filters.exported=p.get('exported')||'';S.filters.sort=p.get('sort')||'created_desc';S.offset=Number(p.get('offset')||0)}return ['images','ranking','aliases','export'].includes(route)?route:'images'}
 function setRoute(route){if(route===S.route){return}closeReview();S.route=route;document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.route===route));document.querySelectorAll('.content>section').forEach(s=>s.style.display='none');$('page-'+route).style.display='';const meta={images:['图片管理','浏览并纠正收藏图片的标注'],ranking:['用户排行榜','基于真实收集记录的贡献与模型置信度'],aliases:['QQ 映射','用昵称与真实 QQ 补全历史合并记录'],export:['数据集导出','选择人工标注并下载训练用 ZIP']};$('pageTitle').textContent=meta[route][0];$('pageDesc').textContent=meta[route][1];$('topActions').innerHTML='';if(route==='images')loadImages();if(route==='ranking')loadRanking();if(route==='aliases')loadAliases();if(route==='export')loadExport()}
 function skeleton(n=8){return Array.from({length:n},()=>'<div class="skeleton"></div>').join('')}
+function activeSenderId(){
+ if(S.filters.user && /^[0-9]{5,20}$/.test(S.filters.user))return S.filters.user;
+ if(S.filters.q && /^[0-9]{5,20}$/.test(S.filters.q.trim()))return S.filters.q.trim();
+ return '';
+}
+async function downloadSenderZip(senderId, senderName=''){
+ if(!senderId){toast('缺少有效的发送者 QQ','err');return}
+ toast(`正在打包 ${senderName||senderId} 的收藏图片…`);
+ try{
+   await V.download('curator/export',{sender_id:senderId,labels:'collect',mode:'sender',only_reviewed:0,mark_exported:0,dedupe:1},`sender_${senderId}.zip`);
+   toast(`已开始下载 ${senderName||senderId} 的图片 ZIP`,'ok');
+ }catch(e){toast('下载失败：'+e.message,'err')}
+}
 function renderGrid(){
  const g=$('grid');
+ const sid=activeSenderId();
+ const dlBtn=$('downloadSenderBtn');
+ if(dlBtn){dlBtn.style.display=sid?'inline-flex':'none';dlBtn.dataset.sid=sid;}
  if(!S.items.length){g.innerHTML='<div class="empty"><strong>没有匹配的图片</strong>尝试调整筛选条件，或清除搜索。</div>';return}
- g.innerHTML=S.items.map(it=>`<article class="img-card${S.selected.has(it.id)?' selected':''}" data-id="${it.id}">
+ g.innerHTML=S.items.map(it=>{
+   const isHuman=!!it.review_label;
+   const lbl=it.label||'unlabeled';
+   const decText=it.decision?(DEC_CN[it.decision]||it.decision):'';
+   const tags=[];
+   if(it.is_repost)tags.push(`<span class="pill repost">疑似网图 · ${it.distinct_groups||2}群/${it.distinct_senders||2}人</span>`);
+   if(decText)tags.push(`<span class="pill tag">${esc(decText)}</span>`);
+   if(it.exported_batch_id)tags.push(`<span class="pill tag">已打包</span>`);
+   return `<article class="img-card${S.selected.has(it.id)?' selected':''}" data-id="${it.id}">
    <div class="thumb" data-preview="${it.id}"><img data-thumb="${it.id}" alt=""><div class="missing" style="display:none">图片不可用</div>
    <button class="check${S.selected.has(it.id)?' on':''}" data-select="${it.id}" aria-label="选择">${S.selected.has(it.id)?'✓':''}</button></div>
-   <div class="card-main"><div class="card-top"><span class="pill ${it.label||'unlabeled'}">${esc(it.label||'unlabeled')}</span><span class="score">${it.source_type==='video'?'视频 · ':''}置信 <b>${scoreText(it.score)}</b></span></div>
+   <div class="card-main"><div class="card-top"><span class="pill ${lbl}${isHuman?'':' model'}" title="${isHuman?'人工已确认':'仅模型预测，尚未人工确认'}">${isHuman?'✓ ':'模型 '}${esc(lbl)}</span><span class="score">${it.source_type==='video'?'视频 · ':''}置信 <b>${scoreText(it.score)}</b></span></div>
+   ${tags.length?`<div class="badges">${tags.join('')}</div>`:''}
    <div class="uname" title="${esc(it.sender_name||it.sender_id||'')}">${esc(it.sender_name||'未知用户')}</div>
    <div class="umeta">${esc(it.sender_id||'QQ 未记录')} · ${esc(it.group_id?('群 '+(it.group_name||it.group_id)):'私聊/转发')} · ${fmtDate(it.created_at)}</div></div>
    <div class="card-actions">${['collect','suspicious','skip'].map(l=>`<button class="btn sm" data-set="${l}" data-id="${it.id}">${l}</button>`).join('')}<button class="btn sm danger" data-delete="${it.id}" title="删除图片">删除</button></div>
- </article>`).join('');
+ </article>`;
+ }).join('');
  $('resultCount').textContent=`${S.total} 张图片`;
  updateBatchbar();
  hydrateThumbs();
@@ -281,7 +335,7 @@ async function setOne(item,label){
    if(r.removed||!matchesFilter(item)){
      S.items=S.items.filter(x=>x.id!==item.id);S.total=Math.max(0,S.total-1);S.selected.delete(item.id);
    }
-   renderGrid();renderPager();updateBatchbar();syncUrl();toast(`已设为 ${label}`);
+   renderGrid();renderPager();updateBatchbar();syncUrl();toast(`已设为 ${label}${r.reevaluated?`（自动重评该用户 ${r.reevaluated} 张待观察图）`:''}`);
  }catch(e){toast('修改失败：'+(e.message||'请求失败'),'err')}
  finally{S.pending.delete(item.id)}
 }
@@ -316,17 +370,50 @@ async function fetchRanking(append=false){
  try{const d=await apiGet('curator/ranking',p);S.legacyUnknown=d.legacy_unknown||0;if(!append)S.rankRows=[];S.rankRows=S.rankRows.concat(d.items||[]);renderRanking(d.total||0);$('rankPager').innerHTML=S.rankRows.length< (d.total||0)?`<button class="btn sm" id="rankMore">加载更多</button>`:'';if($('rankMore'))$('rankMore').onclick=()=>fetchRanking(true)}catch(e){$('rankBody').innerHTML=`<tr><td colspan="10"><div class="empty">加载失败：${esc(e.message)}</div></td></tr>`}
 }
 function renderRanking(total){
- const isKing=S.rankingBoard==='king';$('rankHead').innerHTML=isKing?'<tr><th>排名</th><th>用户</th><th>所在群</th><th>有效 collect</th><th>有效样本</th><th>高置信数</th><th>高置信占比</th><th>平均置信度</th><th>最高</th><th>最近</th></tr>':'<tr><th>排名</th><th>用户</th><th>所在群</th><th>有效 collect</th><th>最近一次有效收集</th></tr>';
- $('rankBody').innerHTML=S.rankRows.length?S.rankRows.map((r,i)=>{const top=i<3?' top':'';return `<tr class="clickable" data-user="${esc(r.sender_id||'')}" data-name="${esc(r.sender_name||'')}"><td class="rank${top}">${r.rank||(i+1)}</td><td><div class="user-cell"><span class="avatar"><span>${esc((r.sender_name||'?').slice(0,1))}</span>${r.avatar_url?`<img src="${esc(r.avatar_url)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none'">`:''}</span><span class="user-line"><span>${esc(r.sender_name||'未知用户')}</span><small>${r.sender_id?('QQ '+esc(r.sender_id)):'QQ 未记录'}</small></span></div></td><td class="secondary">${esc((r.groups||[]).map(g=>(g.group_name||g.group_id)+(g.card?' · '+g.card:'')).filter(Boolean).join('、')||'—')}</td>${isKing?`<td class="num">${r.collect_count}</td><td class="num">${r.confidence_samples}</td><td class="num">${r.high_count}</td><td class="num">${(r.high_ratio*100).toFixed(1)}%</td><td class="num">${r.avg_score==null?'—':Number(r.avg_score).toFixed(3)}</td><td class="num">${r.max_score==null?'—':Number(r.max_score).toFixed(3)}</td><td class="secondary">${fmtDate(r.last_at)}</td>`:`<td class="num">${r.collect_count}</td><td class="secondary">${fmtDate(r.last_at)}</td>`}</tr>`}).join(''):'<tr><td colspan="10"><div class="empty">暂无符合条件的用户</div></td></tr>';
+ const isKing=S.rankingBoard==='king';$('rankHead').innerHTML=isKing?'<tr><th>排名</th><th>用户</th><th>所在群</th><th>有效 collect</th><th>有效样本</th><th>高置信数</th><th>高置信占比</th><th>平均置信度</th><th>最高</th><th>最近</th><th>操作</th></tr>':'<tr><th>排名</th><th>用户</th><th>所在群</th><th>有效 collect</th><th>最近一次有效收集</th><th>操作</th></tr>';
+ $('rankBody').innerHTML=S.rankRows.length?S.rankRows.map((r,i)=>{const top=i<3?' top':'';const dlBtn=r.sender_id?`<button class="btn sm" data-dl-sender="${esc(r.sender_id)}" data-dl-name="${esc(r.sender_name||'')}">下载全部</button>`:'<span class="secondary">—</span>';return `<tr class="clickable" data-user="${esc(r.sender_id||'')}" data-name="${esc(r.sender_name||'')}"><td class="rank${top}">${r.rank||(i+1)}</td><td><div class="user-cell"><span class="avatar"><span>${esc((r.sender_name||'?').slice(0,1))}</span>${r.avatar_url?`<img src="${esc(r.avatar_url)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none'">`:''}</span><span class="user-line"><span>${esc(r.sender_name||'未知用户')}</span><small>${r.sender_id?('QQ '+esc(r.sender_id)):'QQ 未记录'}</small></span></div></td><td class="secondary">${esc((r.groups||[]).map(g=>(g.group_name||g.group_id)+(g.card?' · '+g.card:'')).filter(Boolean).join('、')||'—')}</td>${isKing?`<td class="num">${r.collect_count}</td><td class="num">${r.confidence_samples}</td><td class="num">${r.high_count}</td><td class="num">${(r.high_ratio*100).toFixed(1)}%</td><td class="num">${r.avg_score==null?'—':Number(r.avg_score).toFixed(3)}</td><td class="num">${r.max_score==null?'—':Number(r.max_score).toFixed(3)}</td><td class="secondary">${fmtDate(r.last_at)}</td><td>${dlBtn}</td>`:`<td class="num">${r.collect_count}</td><td class="secondary">${fmtDate(r.last_at)}</td><td>${dlBtn}</td>`}</tr>`}).join(''):'<tr><td colspan="11"><div class="empty">暂无符合条件的用户</div></td></tr>';
 }
 // export
-function exportLabelRows(counts){$('exportLabels').innerHTML=['collect','suspicious','skip'].map(l=>`<label class="checkline"><input type="checkbox" data-export-label="${l}" ${S.exportLabels.has(l)?'checked':''}>${l} <span class="secondary">(${counts?.[l]??'—'})</span></label>`).join('')}
-async function loadExport(){exportLabelRows();await refreshSummary()}
-async function refreshSummary(){
- const labels=[...S.exportLabels];const p={labels:labels.join(','),dedupe:$('exportDedupe').checked?1:0,since:$('exportSince').value?$('exportSince').value+'T00:00:00':'' ,until:$('exportUntil').value?$('exportUntil').value+'T23:59:59':''};
- try{const d=await apiGet('curator/export/summary',p);exportLabelRows(d.counts);$('exportTotal').textContent=d.total.toLocaleString()+' 张';$('exportSize').textContent=`约 ${fmtBytes(d.size_bytes)}${d.missing?' · '+d.missing+' 张缺失':''}${d.duplicates?' · '+d.duplicates+' 张重复':''}`;$('exportLines').innerHTML=Object.entries(d.counts).map(([k,v])=>`<div class="line"><span>${k}</span><b>${v.toLocaleString()} 张</b></div>`).join('')}catch(e){$('exportTotal').textContent='—';$('exportSize').textContent='统计失败：'+e.message}
+function exportLabelRows(counts){$('exportLabels').innerHTML=['collect','skip','suspicious'].map(l=>`<label class="checkline"><input type="checkbox" data-export-label="${l}" ${S.exportLabels.has(l)?'checked':''}>${l} <span class="secondary">(${counts?.[l]??'—'})</span></label>`).join('')}
+async function loadExport(){exportLabelRows();await Promise.all([refreshSummary(),loadExportBatches()])}
+async function loadExportBatches(){
+ try{
+   const d=await apiGet('curator/export/batches');const items=d.items||[];
+   $('exportBatches').innerHTML=items.length?items.map(b=>`<div class="line" style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dashed var(--line);font-size:12px"><span><b>${esc(b.batch_id)}</b> · ${b.mode==='incremental'?'增量':'全量'} · ${esc(b.labels)}</span><span>${b.total_files} 张 · ${fmtDate(b.created_at)}</span></div>`).join(''):'暂无打包记录';
+ }catch(e){$('exportBatches').textContent='加载批次失败'}
 }
-async function doExport(){const labels=[...S.exportLabels];if(!labels.length){toast('请至少选择一个标注','err');return}$('exportBtn').disabled=true;const old=$('exportBtn').textContent;$('exportBtn').textContent='正在打包…';try{await V.download('curator/export',{labels:labels.join(','),dedupe:$('exportDedupe').checked?1:0,include_missing:$('exportMissing').checked?0:1,since:$('exportSince').value?$('exportSince').value+'T00:00:00':'',until:$('exportUntil').value?$('exportUntil').value+'T23:59:59':''},'dataset.zip');toast('数据集 ZIP 已开始下载','ok')}catch(e){toast('导出失败：'+e.message,'err')}finally{$('exportBtn').disabled=false;$('exportBtn').textContent=old}}
+function buildExportParams(){
+ return {
+   labels:[...S.exportLabels].join(','),
+   dedupe:$('exportDedupe').checked?1:0,
+   include_missing:$('exportMissing').checked?0:1,
+   only_reviewed:$('exportOnlyReviewed').checked?1:0,
+   only_unexported:$('exportUnexported').checked?1:0,
+   exclude_repost:$('exportExcludeRepost').checked?1:0,
+   mark_exported:$('exportMarkBatch').checked?1:0,
+   since:$('exportSince').value?$('exportSince').value+'T00:00:00':'',
+   until:$('exportUntil').value?$('exportUntil').value+'T23:59:59':''
+ };
+}
+async function refreshSummary(){
+ try{
+   const d=await apiGet('curator/export/summary',buildExportParams());
+   exportLabelRows(d.counts);
+   $('exportTotal').textContent=d.total.toLocaleString()+' 张';
+   $('exportSize').textContent=`约 ${fmtBytes(d.size_bytes)}${d.hard_examples?' · 含 '+d.hard_examples+' 张错题难例':''}${d.missing?' · '+d.missing+' 张缺失':''}${d.duplicates?' · '+d.duplicates+' 张重复':''}`;
+   $('exportLines').innerHTML=Object.entries(d.counts).map(([k,v])=>`<div class="line"><span>${k}</span><b>${v.toLocaleString()} 张</b></div>`).join('');
+ }catch(e){$('exportTotal').textContent='—';$('exportSize').textContent='统计失败：'+e.message}
+}
+async function doExport(){
+ const labels=[...S.exportLabels];if(!labels.length){toast('请至少选择一个标注','err');return}
+ $('exportBtn').disabled=true;const old=$('exportBtn').textContent;$('exportBtn').textContent='正在打包…';
+ try{
+   await V.download('curator/export',buildExportParams(),'dataset.zip');
+   toast('数据集 ZIP 已开始下载','ok');
+   setTimeout(()=>{refreshSummary();loadExportBatches()},1200);
+ }catch(e){toast('导出失败：'+e.message,'err')}
+ finally{$('exportBtn').disabled=false;$('exportBtn').textContent=old}
+}
 async function deleteImages(ids, label='图片'){
  if(!ids.length)return;
  const count=ids.length;const ok=await confirmDialog('删除图片',`确定删除 <b>${count}</b> 张${label}？图片文件和数据库记录都会被删除，此操作不可撤销。`);if(!ok)return;
@@ -374,7 +461,20 @@ $('sort').onchange=e=>{S.filters.sort=e.target.value;S.offset=0;loadImages()};
 $('search').addEventListener('input',(()=>{let t;return e=>{clearTimeout(t);t=setTimeout(()=>{S.filters.q=e.target.value.trim();S.offset=0;loadImages()},320)}})());
 $('toggleFilters').onclick=()=>{const a=$('advanced');a.style.display=a.style.display==='none'?'block':'none'};
 $('applyFilters').onclick=()=>{S.filters.since=$('since').value?$('since').value+'T00:00:00':'';S.filters.until=$('until').value?$('until').value+'T23:59:59':'';S.filters.min_score=$('minScore').value;S.filters.max_score=$('maxScore').value;S.filters.status=$('status').value;S.offset=0;loadImages()};
-$('clearFilters').onclick=()=>{S.filters={q:'',label:'',status:'',since:'',until:'',min_score:'',max_score:'',sort:'created_desc'};S.offset=0;$('search').value='';$('since').value='';$('until').value='';$('minScore').value='';$('maxScore').value='';$('status').value='';document.querySelectorAll('#labelSeg button').forEach((b,i)=>b.classList.toggle('active',i===0));loadImages()};
+$('clearFilters').onclick=()=>{S.filters={user:'',q:'',label:'',status:'',since:'',until:'',min_score:'',max_score:'',reviewed:'',repost:'',exported:'',sort:'created_desc'};S.quick='all';S.offset=0;$('search').value='';$('since').value='';$('until').value='';$('minScore').value='';$('maxScore').value='';$('status').value='';document.querySelectorAll('#labelSeg button').forEach((b,i)=>b.classList.toggle('active',i===0));document.querySelectorAll('#quickBar [data-quick]').forEach((b,i)=>b.classList.toggle('active',i===0));loadImages()};
+$('quickBar').addEventListener('click',e=>{
+ const b=e.target.closest('[data-quick]');if(!b)return;
+ S.quick=b.dataset.quick;
+ document.querySelectorAll('#quickBar [data-quick]').forEach(x=>x.classList.toggle('active',x===b));
+ S.filters.reviewed='';S.filters.repost='';S.filters.exported='';
+ if(S.quick==='unreviewed')S.filters.reviewed='no';
+ else if(S.quick==='reviewed')S.filters.reviewed='yes';
+ else if(S.quick==='disagree')S.filters.reviewed='disagree';
+ else if(S.quick==='repost')S.filters.repost='yes';
+ else if(S.quick==='unexported')S.filters.exported='unexported';
+ S.offset=0;loadImages();
+});
+$('downloadSenderBtn').onclick=()=>{const sid=$('downloadSenderBtn').dataset.sid;if(sid)downloadSenderZip(sid)};
 $('grid').addEventListener('click',e=>{const sel=e.target.closest('[data-select]');if(sel){const id=sel.dataset.select;S.selected.has(id)?S.selected.delete(id):S.selected.add(id);updateBatchbar();return}const set=e.target.closest('[data-set]');if(set){const it=S.items.find(x=>x.id===set.dataset.id);if(it)setOne(it,set.dataset.set);return}const del=e.target.closest('[data-delete]');if(del){deleteImages([del.dataset.delete]);return}const pv=e.target.closest('[data-preview]');if(pv)preview(pv.dataset.preview)});
 function jumpPage(){const input=$('jumpPage');if(!input)return;const pages=Math.max(1,Math.ceil(S.total/S.limit));const page=Math.max(1,Math.min(pages,Number(input.value)||1));S.offset=(page-1)*S.limit;loadImages();window.scrollTo({top:0,behavior:'smooth'})}
 $('pager').addEventListener('click',e=>{if(e.target.id==='jumpBtn'){jumpPage();return}const b=e.target.closest('[data-page]');if(!b||b.disabled)return;S.offset=(Number(b.dataset.page)-1)*S.limit;loadImages();window.scrollTo({top:0,behavior:'smooth'})});
@@ -388,9 +488,9 @@ document.querySelectorAll('.rank-tabs button').forEach(b=>b.onclick=()=>{S.ranki
 $('rankSearch').addEventListener('input',(()=>{let t;return()=>{clearTimeout(t);t=setTimeout(loadRanking,300)}})());
 $('resolveNames').onclick=async()=>{const b=$('resolveNames');b.disabled=true;const old=b.textContent;b.textContent='查询中…';try{const r=await apiPost('curator/resolve_names',{});toast(`昵称补全完成：${r.resolved.length} 个用户，更新 ${r.updated} 张图片${r.failed.length?`，失败 ${r.failed.length}`:''}`,r.failed.length?'err':'ok');await loadRanking()}catch(e){toast('查询失败：'+e.message,'err')}finally{b.disabled=false;b.textContent=old}};
 ['rankRange','rankSort','rankThreshold','rankMin'].forEach(id=>$(id).addEventListener('change',loadRanking));
-$('rankBody').addEventListener('click',e=>{const tr=e.target.closest('tr[data-user]');if(!tr)return;const key=tr.dataset.user||tr.dataset.name||'';location.hash='#images?user='+encodeURIComponent(key)+'&label=collect'});
+$('rankBody').addEventListener('click',e=>{const dl=e.target.closest('[data-dl-sender]');if(dl){e.stopPropagation();downloadSenderZip(dl.dataset.dlSender,dl.dataset.dlName||'');return}const tr=e.target.closest('tr[data-user]');if(!tr)return;const key=tr.dataset.user||tr.dataset.name||'';location.hash='#images?user='+encodeURIComponent(key)+'&label=collect'});
 $('exportLabels').addEventListener('change',e=>{const cb=e.target.closest('[data-export-label]');if(!cb)return;cb.checked?S.exportLabels.add(cb.dataset.exportLabel):S.exportLabels.delete(cb.dataset.exportLabel);refreshSummary()});
-['exportDedupe','exportMissing','exportSince','exportUntil'].forEach(id=>$(id).addEventListener('change',refreshSummary));$('refreshExport').onclick=refreshSummary;$('exportBtn').onclick=doExport;
+['exportDedupe','exportMissing','exportSince','exportUntil','exportOnlyReviewed','exportUnexported','exportExcludeRepost','exportMarkBatch'].forEach(id=>$(id).addEventListener('change',refreshSummary));$('refreshExport').onclick=refreshSummary;$('exportBtn').onclick=doExport;
 $('modal').addEventListener('click',e=>{const b=e.target.closest('[data-close="modal"]');if(b)closeModal()});
 // boot
 const initial=parseRoute();S.route=initial;document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.route===initial));document.querySelectorAll('.content>section').forEach(s=>s.style.display='none');$('page-'+initial).style.display='';const meta={images:['图片管理','浏览并纠正收藏图片的标注'],ranking:['用户排行榜','基于真实收集记录的贡献与模型置信度'],aliases:['QQ 映射','用昵称与真实 QQ 补全历史合并记录'],export:['数据集导出','选择人工标注并下载训练用 ZIP']};$('pageTitle').textContent=meta[initial][0];$('pageDesc').textContent=meta[initial][1];

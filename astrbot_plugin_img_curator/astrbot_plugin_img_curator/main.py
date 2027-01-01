@@ -6,6 +6,7 @@ import asyncio
 import base64
 import csv
 import io
+import json
 import mimetypes
 import re
 import shutil
@@ -13,6 +14,7 @@ import time
 import uuid
 import zipfile
 from collections import defaultdict, deque
+from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -27,12 +29,34 @@ from quart import jsonify, request, send_file
 
 from .core.config import PluginConfig
 from .core.forward_media import ForwardMediaExtractor
+from .core.forwarding import (
+    mask_id,
+    remember_route,
+    resolve_route,
+    send_private_media,
+)
 from .core.model import TasteOnnxModel
 from .core.pipeline import CuratorPipeline, Job
 from .core.store import Store
 
 PLUGIN_NAME = "astrbot_plugin_img_curator"
 PLUGIN_VERSION = "2.0.0"
+
+_FORWARD_REASON_TEXT = {
+    "no_platform": "没有 aiocqhttp(OneBot v11) 平台，SnowLuma 需要通过 aiocqhttp 适配器接入",
+    "no_bot": "OneBot 平台没有可用的 bot 客户端",
+    "offline": "OneBot API 通道未连接（协议端 WebSocket 断开或机器人离线）",
+    "ambiguous": "存在多个 OneBot 连接，无法确定用哪个机器人发送",
+    "platform_missing": "指定的转发平台不存在或未加载",
+    "self_id_missing": "指定的机器人 QQ 未连接到该平台",
+    "api_unavailable": "OneBot API 不可用（ApiNotAvailable）",
+    "network": "OneBot WebSocket 网络异常",
+    "timeout": "发送超时",
+    "invalid_target": "目标 QQ 号无效",
+    "file_missing": "待转发的文件不存在",
+    "action_failed": "协议端拒绝发送（目标不是好友、被风控或账号不可用等）",
+    "error": "未预期的异常",
+}
 
 
 class GroupRateLimiter:
@@ -74,6 +98,9 @@ class Main(Star):
         self.pipeline.on_saved = self._forward_saved
         self.rate_limiter = GroupRateLimiter(self.cfg.rate_limit_count, self.cfg.rate_limit_window_sec)
         self._group_cache: dict[str, tuple[float, str]] = {}
+        # sender QQ -> (platform_id, self_id), used only to disambiguate which
+        # bot account should deliver a private auto-forward.
+        self._route_hints: dict[str, tuple[str, str]] = {}
         self._warm_task: asyncio.Task | None = None
         self._model_watch_task: asyncio.Task | None = None
         self._stopping = False
@@ -142,6 +169,7 @@ class Main(Star):
     async def on_group_image(self, event: AstrMessageEvent) -> None:
         if self._stopping:
             return
+        self._remember_event_route(event)
         if not self.cfg.enabled or _looks_like_our_command(event.message_str):
             return
         if event.get_self_id() and event.get_sender_id() == event.get_self_id():
@@ -158,6 +186,7 @@ class Main(Star):
     async def on_private_message(self, event: AstrMessageEvent) -> None:
         if self._stopping:
             return
+        self._remember_event_route(event)
         if not self.cfg.enabled or _looks_like_our_command(event.message_str):
             return
         if event.get_self_id() and event.get_sender_id() == event.get_self_id():
@@ -216,6 +245,7 @@ class Main(Star):
         if group_id and not self.rate_limiter.allow(group_id):
             self.logger.warning("触发频率限制，媒体已跳过")
             return
+        burst_id = uuid.uuid4().hex[:12] if len(items) > 1 else ""
         for component, media_type, sender_id, sender_name in items:
             await self.pipeline.enqueue(
                 Job(
@@ -226,6 +256,7 @@ class Main(Star):
                     group_id=group_id,
                     group_name=group_name,
                     message_id=message_id,
+                    burst_id=burst_id,
                 )
             )
 
@@ -245,6 +276,7 @@ class Main(Star):
             ("curator/aliases", self.api_aliases, ["GET"]),
             ("curator/aliases", self.api_set_alias, ["POST"]),
             ("curator/export/summary", self.api_export_summary, ["GET"]),
+            ("curator/export/batches", self.api_export_batches, ["GET"]),
             ("curator/export", self.api_export, ["GET"]),
         )
         for path, handler, methods in routes:
@@ -277,7 +309,7 @@ class Main(Star):
         limit = self._int_arg("limit", 24, 1, 96)
         offset = self._int_arg("offset", 0, 0, 10_000_000)
         sort = args.get("sort", "created_desc")
-        if sort not in {"created_desc", "created_asc", "score_desc", "score_asc", "sender_asc"}:
+        if sort not in {"created_desc", "created_asc", "score_desc", "score_asc", "uncertain", "sender_asc"}:
             sort = "created_desc"
         kwargs = {
             "user": args.get("user", ""),
@@ -288,6 +320,10 @@ class Main(Star):
             "until": args.get("until", ""),
             "min_score": self._float_arg("min_score"),
             "max_score": self._float_arg("max_score"),
+            "reviewed": args.get("reviewed", ""),
+            "repost": args.get("repost", ""),
+            "exported": args.get("exported", ""),
+            "decision": args.get("decision", ""),
             "limit": limit,
             "offset": offset,
             "sort": sort,
@@ -297,6 +333,8 @@ class Main(Star):
             "id", "label", "status", "score", "sender_id", "sender_name",
             "group_id", "group_name", "created_at", "reviewed_at", "source_type",
             "width", "height", "size_bytes", "top_group", "review_label",
+            "decision", "decision_detail", "is_repost", "distinct_senders",
+            "distinct_groups", "exported_batch_id", "exported_at", "model_version",
         )
         rows = [
             {**{key: row.get(key) for key in safe_fields}, "url": self._image_url(row["id"])}
@@ -306,6 +344,8 @@ class Main(Star):
             user=kwargs["user"], label=kwargs["label"], status=kwargs["status"],
             q=kwargs["q"], since=kwargs["since"], until=kwargs["until"],
             min_score=kwargs["min_score"], max_score=kwargs["max_score"],
+            reviewed=kwargs["reviewed"], repost=kwargs["repost"],
+            exported=kwargs["exported"], decision=kwargs["decision"],
         )
         return jsonify({"items": rows, "total": total, "limit": limit, "offset": offset})
 
@@ -396,7 +436,15 @@ class Main(Star):
                 file_name=target.name, stored_path=str(target),
                 poster_path=str(poster_target) if poster_target else None,
             )
-            return {"ok": True, "id": image_id, "label": "collect", "status": "saved", "moved": True}
+            reeval = (
+                self.pipeline.reevaluate_sender_pending(str(row.get("sender_id") or ""))
+                if self.cfg.reeval_on_save
+                else 0
+            )
+            return {
+                "ok": True, "id": image_id, "label": "collect", "status": "saved",
+                "moved": True, "reevaluated": reeval,
+            }
 
         if label == "collect" and not has_file:
             raise ValueError("image file is not available")
@@ -616,13 +664,25 @@ class Main(Star):
             return jsonify({"error": str(exc)}), 400
         return jsonify({"ok": True, "updated": updated})
 
+    async def api_export_batches(self):
+        return jsonify({"items": self.store.list_export_batches(20)})
+
     async def api_export_summary(self):
         labels = self._export_labels()
+        mode = request.args.get("mode", "dataset")
+        only_reviewed = request.args.get("only_reviewed", "0" if mode == "sender" else "1") not in {"0", "false", "False"}
+        only_unexported = request.args.get("only_unexported", "0") in {"1", "true", "True"}
+        exclude_repost = request.args.get("exclude_repost", "0") in {"1", "true", "True"}
+        sender_id = request.args.get("sender_id", "").strip()
         rows = self.store.export_rows(
             labels=labels,
             since=request.args.get("since", ""),
             until=request.args.get("until", ""),
             include_missing=True,
+            only_reviewed=only_reviewed,
+            only_unexported=only_unexported,
+            exclude_repost=exclude_repost,
+            sender_id=sender_id,
         )
         dedupe = request.args.get("dedupe", "1") not in {"0", "false", "False"}
         seen: set[str] = set()
@@ -631,9 +691,10 @@ class Main(Star):
         missing = 0
         total_bytes = 0
         duplicates = 0
+        hard_examples = 0
         root = self.cfg.data_dir.resolve()
         for row in rows:
-            label = row.get("review_label") or row.get("top_group") or ""
+            label = (row.get("review_label") or "") if only_reviewed else (row.get("review_label") or row.get("top_group") or "")
             if label not in counts:
                 continue
             if dedupe and row.get("sha256"):
@@ -647,30 +708,48 @@ class Main(Star):
                 continue
             counts[label] += 1
             available += 1
+            if (row.get("review_label") or "") and (row.get("review_label") != row.get("top_group")):
+                hard_examples += 1
             total_bytes += path.stat().st_size
         return jsonify({
             "labels": labels, "counts": counts, "total": available,
             "missing": missing, "duplicates": duplicates, "size_bytes": total_bytes,
+            "hard_examples": hard_examples, "only_reviewed": only_reviewed,
+            "only_unexported": only_unexported, "exclude_repost": exclude_repost,
+            "sender_id": sender_id,
         })
 
     async def api_export(self):
         labels = self._export_labels()
         if not labels:
             return jsonify({"error": "请至少选择一个标注"}), 400
+        mode = request.args.get("mode", "dataset")
+        sender_id = request.args.get("sender_id", "").strip()
+        if sender_id and mode == "dataset":
+            mode = "sender"
+        only_reviewed = request.args.get("only_reviewed", "0" if mode == "sender" else "1") not in {"0", "false", "False"}
+        only_unexported = request.args.get("only_unexported", "0") in {"1", "true", "True"}
+        exclude_repost = request.args.get("exclude_repost", "0") in {"1", "true", "True"}
+        mark_exported = request.args.get("mark_exported", "0" if mode == "sender" else "1") not in {"0", "false", "False"}
         rows = self.store.export_rows(
             labels=labels,
             since=request.args.get("since", ""),
             until=request.args.get("until", ""),
             include_missing=True,
+            only_reviewed=only_reviewed,
+            only_unexported=only_unexported,
+            exclude_repost=exclude_repost,
+            sender_id=sender_id,
         )
         dedupe = request.args.get("dedupe", "1") not in {"0", "false", "False"}
         include_missing = request.args.get("include_missing", "0") in {"1", "true", "True"}
         root = self.cfg.data_dir.resolve()
         seen: set[str] = set()
         selected: list[tuple[dict, Path, str]] = []
+        counts = {label: 0 for label in labels}
         missing = 0
         for row in rows:
-            label = row.get("review_label") or row.get("top_group") or ""
+            label = (row.get("review_label") or "") if only_reviewed else (row.get("review_label") or row.get("top_group") or "")
             if label not in labels:
                 continue
             if dedupe and row.get("sha256"):
@@ -682,35 +761,74 @@ class Main(Star):
                 missing += 1
                 continue
             selected.append((row, path, label))
+            counts[label] += 1
         if not selected and not include_missing:
             return jsonify({"error": "没有可导出的有效图片"}), 400
 
         self.cfg.tmp_dir.mkdir(parents=True, exist_ok=True)
-        target = self.cfg.tmp_dir / f"dataset_{uuid.uuid4().hex}.zip"
+        batch_id = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        target = self.cfg.tmp_dir / f"{batch_id}.zip"
+        flat_sender = mode == "sender"
+
         def build_zip() -> None:
             with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
                 meta = io.StringIO()
                 writer = csv.writer(meta)
-                writer.writerow(["image_id", "label", "status", "sender_id", "sender_name", "group_id", "group_name", "score", "created_at"])
+                writer.writerow([
+                    "image_id", "label", "review_label", "top_group", "status", "decision",
+                    "is_repost", "sender_id", "sender_name", "group_id", "group_name", "score", "created_at",
+                ])
+                manifest_lines: list[str] = []
                 for index, (row, path, label) in enumerate(selected, 1):
-                    safe_name = f"{index:05d}_{row['id'][:8]}{path.suffix.lower() or '.jpg'}"
-                    zf.write(path, f"{label}/{safe_name}")
+                    short_sha = (row.get("sha256") or row["id"])[:16]
+                    safe_name = f"{index:05d}_{short_sha}{path.suffix.lower() or '.jpg'}"
+                    arc_name = safe_name if flat_sender else f"{label}/{safe_name}"
+                    zf.write(path, arc_name)
                     writer.writerow([
-                        row.get("id"), label, row.get("status"), row.get("sender_id"),
-                        row.get("sender_name"), row.get("group_id"), row.get("group_name"),
+                        row.get("id"), label, row.get("review_label"), row.get("top_group"),
+                        row.get("status"), row.get("decision"), row.get("is_repost"),
+                        row.get("sender_id"), row.get("sender_name"),
+                        row.get("group_id"), row.get("group_name"),
                         row.get("score"), row.get("created_at"),
                     ])
+                    manifest_lines.append(json.dumps({
+                        "file": arc_name,
+                        "image_id": row.get("id"),
+                        "label": label,
+                        "review_label": row.get("review_label") or "",
+                        "model_label": row.get("top_group") or "",
+                        "is_hard_example": bool((row.get("review_label") or "") and row.get("review_label") != row.get("top_group")),
+                        "is_repost": bool(row.get("is_repost")),
+                        "score": row.get("score"),
+                        "sha256": row.get("sha256") or "",
+                    }, ensure_ascii=False))
                 zf.writestr("metadata.csv", meta.getvalue())
+                zf.writestr("manifest.jsonl", "\n".join(manifest_lines) + ("\n" if manifest_lines else ""))
 
         try:
             await asyncio.to_thread(build_zip)
         except Exception:
             target.unlink(missing_ok=True)
             raise
+        if mark_exported and selected and mode != "sender":
+            await asyncio.to_thread(
+                self.store.create_export_batch,
+                batch_id=batch_id,
+                mode="incremental" if only_unexported else "full",
+                labels=labels,
+                only_reviewed=only_reviewed,
+                counts=counts,
+                image_ids=[row["id"] for row, _, _ in selected],
+            )
         asyncio.create_task(self._cleanup_export(target))
+        if mode == "sender" and sender_id:
+            safe_sid = "".join(ch for ch in sender_id if ch.isalnum() or ch in ("_", "-"))[:32] or "sender"
+            download_name = f"sender_{safe_sid}.zip"
+        else:
+            download_name = f"{batch_id}.zip"
         return await send_file(
             str(target), mimetype="application/zip",
-            as_attachment=True, attachment_filename="dataset.zip",
+            as_attachment=True, attachment_filename=download_name,
         )
 
     @staticmethod
@@ -718,18 +836,94 @@ class Main(Star):
         await asyncio.sleep(600)
         path.unlink(missing_ok=True)
 
+    def _remember_event_route(self, event: AstrMessageEvent) -> None:
+        remember_route(
+            self._route_hints,
+            str(event.get_sender_id() or ""),
+            str(event.get_platform_id() or ""),
+            str(event.get_self_id() or ""),
+        )
+
+    def _forward_meta(self, key: str) -> str:
+        try:
+            return str(self.store.get_meta(key, "") or "").strip()
+        except Exception:
+            self.logger.debug("读取转发路由元数据失败: %s", key, exc_info=True)
+            return ""
+
+    def _forward_preferences(
+        self, target: str
+    ) -> tuple[str, str, tuple[str, str] | None]:
+        """Config wins, then the route captured by ``/imgfilter forward_to``."""
+        platform_id = str(self.cfg.forward_platform_id or "").strip()
+        self_id = str(self.cfg.forward_self_id or "").strip()
+        if not platform_id and not self_id:
+            platform_id = self._forward_meta("forward_platform_id")
+            self_id = self._forward_meta("forward_self_id")
+        return platform_id, self_id, self._route_hints.get(str(target or ""))
+
+    def _forward_route_label(self) -> str:
+        platform_id, self_id, _ = self._forward_preferences(self.forward_to_qq)
+        if not platform_id and not self_id:
+            return "自动选择（仅在唯一连接时发送）"
+        return (
+            f"平台 {platform_id or '自动'} / 机器人 "
+            f"{mask_id(self_id) if self_id else '自动'}"
+        )
+
     async def _forward_saved(self, job, path: Path, record: dict) -> None:
         target = str(self.forward_to_qq or "").strip()
         if not target:
             return
-        bot = self._onebot_client()
-        if bot is None:
-            self.logger.warning("自动转发失败：没有可用的 OneBot 适配器")
-            return
         media_type = "video" if record.get("source_type") == "video" else "image"
-        message = [{"type": media_type, "data": {"file": Path(path).as_uri()}}]
-        await bot.call_action("send_private_msg", user_id=int(target), message=message)
-        self.logger.info("已自动转发收藏%s到 QQ %s", media_type, target)
+        media_label = "视频" if media_type == "video" else "图片"
+        try:
+            await self._forward_private_media(target, Path(path), media_type)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # The image/video is already stored and recorded at this point.
+            # Forwarding must never turn a successful collection into a failure.
+            self.logger.exception("自动转发收藏%s时发生未预期异常，收藏记录不受影响", media_label)
+
+    async def _forward_private_media(self, target: str, path: Path, media_type: str) -> None:
+        media_label = "视频" if media_type == "video" else "图片"
+        if not target.isdigit() or not (5 <= len(target) <= 20):
+            self.logger.warning("自动转发跳过：forward_to_qq 不是合法的 QQ 号")
+            return
+        platform_id, self_id, hint = self._forward_preferences(target)
+        resolution = resolve_route(
+            self.context, platform_id=platform_id, self_id=self_id, hint=hint
+        )
+        if resolution.endpoint is None:
+            reason = _FORWARD_REASON_TEXT.get(resolution.reason, resolution.reason or "未知原因")
+            detail = f"；{resolution.detail}" if resolution.detail else ""
+            candidates = (
+                f"；候选={', '.join(resolution.candidates)}" if resolution.candidates else ""
+            )
+            self.logger.warning(
+                "自动转发收藏%s失败：%s%s%s（目标 QQ %s）",
+                media_label, reason, detail, candidates, mask_id(target),
+            )
+            return
+
+        endpoint = resolution.endpoint
+        result = await send_private_media(self.context, endpoint, target, path, media_type)
+        route = f"平台 {endpoint.platform_id or '?'} / 机器人 {mask_id(endpoint.self_id)}"
+        if result.ok:
+            api = "官方接口" if result.via == "official" else "OneBot API"
+            self.logger.info(
+                "已自动转发收藏%s到 QQ %s（%s，%s）",
+                media_label, mask_id(target), route, api,
+            )
+            return
+        reason = _FORWARD_REASON_TEXT.get(result.reason, result.reason or "未知原因")
+        detail = f"；{result.detail}" if result.detail else ""
+        api = {"official": "官方接口", "onebot": "OneBot API"}.get(result.via, "未知接口")
+        self.logger.warning(
+            "自动转发收藏%s失败：%s%s（目标 QQ %s，%s，%s）",
+            media_label, reason, detail, mask_id(target), route, api,
+        )
 
     def _record_group_member(self, event: AstrMessageEvent, group_id: str, group_name: str) -> None:
         sender_id = str(event.get_sender_id() or "")
@@ -777,11 +971,12 @@ class Main(Star):
         snap = self.pipeline.snapshot()
         ms = self.model.status()
         state = "已暂停" if snap["paused"] else "运行中"
+        route_suffix = f"（{self._forward_route_label()}）" if self.forward_to_qq else ""
         yield event.plain_result(
             f"图片筛选：{state} | 识别：{'开' if self.cfg.recognition_enabled else '关'}\n"
             f"队列：{snap['queue']}/{snap['queue_capacity']}\n"
             f"模型：{ms['model']} [{ms['state']}] {ms['weights_mb']} MB\n"
-            f"自动转发：{self.forward_to_qq or '关闭'}\n"
+            f"自动转发：{self.forward_to_qq or '关闭'}{route_suffix}\n"
             f"审核/导出：AstrBot 管理界面 → 插件 → 可视化视图\n"
             f"目录：{self.cfg.save_dir}"
         )
@@ -909,7 +1104,17 @@ class Main(Star):
             return
         self.forward_to_qq = value
         self.store.set_meta("forward_to_qq", value)
-        yield event.plain_result(f"已设置收藏图片自动转发到 QQ {value}。")
+        # Remember which bot instance received this command so that a later
+        # auto-forward uses the same platform/QQ even when several OneBot
+        # services are connected.
+        platform_id = str(event.get_platform_id() or "")
+        self_id = str(event.get_self_id() or "")
+        if platform_id and self_id:
+            self.store.set_meta("forward_platform_id", platform_id)
+            self.store.set_meta("forward_self_id", self_id)
+        yield event.plain_result(
+            f"已设置收藏图片自动转发到 QQ {value}（{self._forward_route_label()}）。"
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @imgfilter.command("help")
